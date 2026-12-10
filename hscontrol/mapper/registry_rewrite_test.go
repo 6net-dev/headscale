@@ -289,7 +289,7 @@ func TestRewriteNeverKeepsTheNodeAsItsOwnPeer(t *testing.T) {
 // been rendered. The peer is dropped and the drop is announced, because the
 // client would otherwise keep it forever.
 func TestRewriteDropsAPeerGentilityRefuses(t *testing.T) {
-	for _, refusal := range []error{registry.ErrUnknownNode, registry.ErrNotRendered} {
+	for _, refusal := range []error{registry.ErrUnknownNode, registry.ErrNotRendered, registry.ErrRemoved} {
 		t.Run(refusal.Error(), func(t *testing.T) {
 			store := newFakeWorlds(map[string]*registry.World{
 				"1": world("1", "acme", "n1", []string{selfAddr},

@@ -53,9 +53,10 @@ const (
 )
 
 // registryRewriteWithheld counts the map responses the rewrite refused to let
-// out. See the fail-closed note on [mapper.rewriteFromRegistry]: the node
-// keeps its last netmap and is told nothing, so this counter is the whole of
-// the signal.
+// out because it had no World it could use. See the fail-closed note on
+// [mapper.rewriteFromRegistry]: the node keeps its last netmap and is told
+// nothing, so this counter is the whole of the signal. A removed node's
+// response is withheld too and is not counted: the registry answered.
 var registryRewriteWithheld = promauto.NewCounter(prometheus.CounterOpts{
 	Namespace: "headscale",
 	Name:      "registry_rewrite_withheld_total",
@@ -106,6 +107,14 @@ const (
 // stale-but-sealed netmap beats a fresh one that violates the org
 // seam.
 //
+// The exception is a node the registry says is removed
+// ([registry.ErrRemoved]): that is an answer and not an error, so its response
+// is withheld whatever is cached. It is not counted in
+// [registryRewriteWithheld], whose rise means a registry this head cannot use.
+// A live stream keeps its last netmap, and a new one fails after the node has
+// connected, so the node can show online for about ten seconds a retry. Both
+// end when the removed event or the sweep deletes the node.
+//
 // # What "withheld" means to the node
 //
 // An error here fails the whole map response. On the ASYNC path — every
@@ -151,7 +160,9 @@ func (m *mapper) rewriteFromRegistry(nodeID types.NodeID, resp *tailcfg.MapRespo
 
 	world, err := m.fetchWorld(nodeID)
 	if err != nil {
-		registryRewriteWithheld.Inc()
+		if !errors.Is(err, registry.ErrRemoved) {
+			registryRewriteWithheld.Inc()
+		}
 
 		return err
 	}
@@ -239,6 +250,13 @@ func (m *mapper) reportBaseDomain(rendered, configured string) {
 // map is being rewritten from. A registry that cannot be reached degrades to
 // the last World seen for that node; a node with no cached World has no
 // document to be sealed against, and the caller withholds the response.
+//
+// Of the ways the registry says there is no World, only removal is refused
+// whatever is cached, because only removal is authority to withhold a node's
+// own map: an unrecognised 404 can come from something that is not the
+// registry's answer about the node, and a 409 is waited out. [mapper.peerWorld]
+// treats all three alike. The difference is deliberate: hiding a peer is the
+// cautious act, and for a node's own map it is keeping it sealed as last seen.
 func (m *mapper) fetchWorld(nodeID types.NodeID) (*registry.World, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), registrySelfTimeout)
 	defer cancel()
@@ -252,6 +270,12 @@ func (m *mapper) fetchWorld(nodeID types.NodeID) (*registry.World, error) {
 		m.cacheWorld(nodeID, world)
 
 		return world, nil
+	}
+
+	if errors.Is(err, registry.ErrRemoved) {
+		m.invalidateWorld(nodeID)
+
+		return nil, fmt.Errorf("withholding the map of node %d: %w", nodeID, err)
 	}
 
 	cached, _ := m.cachedWorld(nodeID)
@@ -274,13 +298,22 @@ func (m *mapper) fetchWorld(nodeID types.NodeID) (*registry.World, error) {
 //
 // # A refusal and an outage are different facts
 //
-// Gentility saying there is no World here ([registry.ErrUnknownNode],
-// [registry.ErrNotRendered]) is an ANSWER, and the peer is dropped and the drop
-// announced. A read that did not complete — a timeout, a 5xx, a 429 — is not an
-// answer at all: with a cached document the peer is served as last seen, and
-// with none this round says nothing about it. Treating the second as the first
-// would have every registry hiccup tell every client that its peers had been
-// revoked, and a netmap rebuilt from a lie is worse than one rebuilt late.
+// Gentility saying there is no World here ([answered]) is an ANSWER, and the
+// peer is dropped and the drop announced. A read that did not complete — a
+// timeout, a 5xx, a 429 — is not an answer at all: with a cached document the
+// peer is served as last seen, and with none this round says nothing about it.
+// Treating the second as the first would have every registry hiccup tell every
+// client that its peers had been revoked, and a netmap rebuilt from a lie is
+// worse than one rebuilt late.
+//
+// # What an answer waits for
+//
+// A fresh entry is served without asking, so with a registry that can be
+// reached an answer is heard within [defaultWorldTTL] of the entry's age, and
+// only when something reads the World. A drop therefore reaches a viewer at its
+// next map build after the entry ages out; nothing here wakes it. The removed
+// event is the prompt path and this is the backstop. A dropped node has no
+// entry, so each read of it asks again until the event or the sweep deletes it.
 func (m *mapper) peerWorld(nodeID types.NodeID) (*registry.World, peerFate) {
 	cached, fresh := m.cachedWorld(nodeID)
 	if fresh {
@@ -292,7 +325,7 @@ func (m *mapper) peerWorld(nodeID types.NodeID) (*registry.World, peerFate) {
 
 	world, err := m.regClient.World(ctx, registry.NodeID(nodeID.Uint64()))
 	if err != nil {
-		if errors.Is(err, registry.ErrUnknownNode) || errors.Is(err, registry.ErrNotRendered) {
+		if answered(err) {
 			log.Info().
 				Err(err).
 				Uint64("peer.id", nodeID.Uint64()).
@@ -527,10 +560,12 @@ func (m *mapper) refreshWorld(sweep context.Context, nodeID types.NodeID) {
 }
 
 // answered says whether an error is Gentility's answer about a node rather
-// than a failure to hear one. The two call for opposite handling everywhere on
-// this channel, so the distinction is named once.
+// than a failure to hear one. The two call for opposite handling of every peer
+// and cached World, so the distinction is named once. A node's own World is
+// judged apart: see [mapper.fetchWorld].
 func answered(err error) bool {
 	return errors.Is(err, registry.ErrUnknownNode) ||
+		errors.Is(err, registry.ErrRemoved) ||
 		errors.Is(err, registry.ErrNotRendered) ||
 		errors.Is(err, errUnsupportedWorld)
 }

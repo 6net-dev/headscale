@@ -1057,3 +1057,112 @@ func TestRewriteKeepsTheReadablePathsBesideABrokenOne(t *testing.T) {
 	assert.Equal(t, []string{selfAddr + "/128"}, rules[0].SrcIPs)
 	assert.Equal(t, tailcfg.PortRange{First: 8443, Last: 8443}, rules[0].DstPorts[0].Ports)
 }
+
+func worldV2(headNodeID, label string, addrs []string, filters ...registry.Filter) *registry.World {
+	return &registry.World{
+		RendererVersion: registry.RendererVersion2,
+		Revision:        1,
+		HeadNodeID:      headNodeID,
+		Addresses:       addrs,
+		Names:           []registry.Name{{Org: "acme", Label: label}},
+		Filters:         filters,
+	}
+}
+
+func filterRulesV2(t *testing.T, filters ...registry.Filter) []tailcfg.FilterRule {
+	t.Helper()
+
+	self := worldV2("1", "n1", []string{selfAddr}, filters...)
+	store := newFakeWorlds(map[string]*registry.World{"1": self})
+	resp := &tailcfg.MapResponse{
+		Node:          worldNode(1, "100.64.0.1"),
+		PacketFilters: map[string][]tailcfg.FilterRule{},
+	}
+
+	require.NoError(t, newTestMapper(store).rewriteFromRegistry(types.NodeID(1), resp))
+
+	return resp.PacketFilters["base"]
+}
+
+func TestRewriteV2PortRangesAndProtos(t *testing.T) {
+	rules := filterRulesV2(t,
+		registry.Filter{
+			Src:        selfAddr + "/128",
+			Dst:        reachedAddr + "/128",
+			PortRanges: []registry.PortRange{{80, 80}, {8000, 8100}},
+			Protos:     []int{6},
+		},
+		registry.Filter{
+			Src:        selfAddr + "/128",
+			Dst:        gatewayAddr + "/128",
+			PortRanges: []registry.PortRange{{0, 65535}},
+		},
+	)
+
+	require.Len(t, rules, 2)
+	assert.Equal(t, []string{selfAddr + "/128"}, rules[0].SrcIPs)
+	assert.Equal(t, []int{6}, rules[0].IPProto)
+	assert.Equal(t, []tailcfg.NetPortRange{
+		{IP: reachedAddr + "/128", Ports: tailcfg.PortRange{First: 80, Last: 80}},
+		{IP: reachedAddr + "/128", Ports: tailcfg.PortRange{First: 8000, Last: 8100}},
+	}, rules[0].DstPorts)
+
+	assert.Equal(t, []string{selfAddr + "/128"}, rules[1].SrcIPs)
+	assert.Nil(t, rules[1].IPProto)
+	assert.Equal(t, []tailcfg.NetPortRange{
+		{IP: gatewayAddr + "/128", Ports: tailcfg.PortRange{First: 0, Last: 65535}},
+	}, rules[1].DstPorts)
+}
+
+func TestRewriteV2FailsClosedOnInvalidRangesOrProtos(t *testing.T) {
+	// Empty port_ranges, inverted ranges, out-of-bounds ranges, and non-empty
+	// protos containing only invalid protocol numbers must all drop rather than
+	// widen to PortRangeAny or nil IPProto.
+	rules := filterRulesV2(t,
+		registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128"},
+		registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128", PortRanges: []registry.PortRange{{9000, 8000}, {-1, 80}, {80, 70000}}},
+		registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128", PortRanges: []registry.PortRange{{443, 443}}, Protos: []int{0, 256, -1}},
+		// Valid entry alongside invalid range keeps the valid range.
+		registry.Filter{Src: selfAddr + "/128", Dst: gatewayAddr + "/128", PortRanges: []registry.PortRange{{9000, 8000}, {443, 443}}, Protos: []int{0, 17}},
+	)
+
+	require.Len(t, rules, 1)
+	assert.Equal(t, []int{17}, rules[0].IPProto)
+	assert.Equal(t, []tailcfg.NetPortRange{
+		{IP: gatewayAddr + "/128", Ports: tailcfg.PortRange{First: 443, Last: 443}},
+	}, rules[0].DstPorts)
+}
+
+func TestRewriteV2PeerVisibilityFromPortRangeFilters(t *testing.T) {
+	self := worldV2("1", "n1", []string{selfAddr},
+		registry.Filter{
+			Src:        selfAddr + "/128",
+			Dst:        reachedAddr + "/128",
+			PortRanges: []registry.PortRange{{0, 65535}},
+			Protos:     []int{58},
+		},
+	)
+	reached := worldV2("2", "n2", []string{reachedAddr})
+	unreached := worldV2("3", "n3", []string{unreachedddr})
+
+	store := newFakeWorlds(map[string]*registry.World{"1": self, "2": reached, "3": unreached})
+	resp := &tailcfg.MapResponse{
+		Node:          worldNode(1, "100.64.0.1"),
+		Peers:         []*tailcfg.Node{worldNode(2, "100.64.0.2"), worldNode(3, "100.64.0.3")},
+		PacketFilters: map[string][]tailcfg.FilterRule{},
+	}
+
+	require.NoError(t, newTestMapper(store).rewriteFromRegistry(types.NodeID(1), resp))
+	require.Len(t, resp.Peers, 1)
+	assert.Equal(t, tailcfg.NodeID(2), resp.Peers[0].ID)
+	assert.Equal(t, []tailcfg.NodeID{3}, resp.PeersRemoved)
+}
+
+func TestPortRangeUnmarshalRejectsWrongArity(t *testing.T) {
+	var f registry.Filter
+	require.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80]]}`), &f))
+	require.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80,81,82]]}`), &f))
+	require.NoError(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80,443]],"protos":[6]}`), &f))
+	assert.Equal(t, []registry.PortRange{{80, 443}}, f.PortRanges)
+	assert.Equal(t, []int{6}, f.Protos)
+}

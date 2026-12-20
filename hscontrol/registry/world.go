@@ -122,6 +122,7 @@ type PortRange [2]int
 // rejected rather than silently zero-filled or truncated.
 func (r *PortRange) UnmarshalJSON(data []byte) error {
 	var elems []int
+
 	err := json.Unmarshal(data, &elems)
 	if err != nil {
 		return err

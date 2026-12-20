@@ -42,6 +42,34 @@ func TestRegistryCacheRoundTrip(t *testing.T) {
 		loaded.worldsByNodeID())
 }
 
+func TestRegistryCacheRoundTripV2World(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry-cache-v2.json")
+	cursor := int64(99)
+	w := &registry.World{
+		RendererVersion: registry.RendererVersion2,
+		Revision:        12,
+		HeadNodeID:      "4",
+		Addresses:       []string{"fd7a:115c:a1e0:1::b"},
+		Filters: []registry.Filter{
+			{
+				Src:        "fd7a:115c:a1e0:1::b/128",
+				Dst:        "fd7a:115c:a1e0:1::1/128",
+				PortRanges: []registry.PortRange{{80, 80}, {8000, 8100}},
+				Protos:     []int{6},
+			},
+		},
+	}
+
+	require.NoError(t, saveRegistryCache(path, registryCache{
+		Cursor: &cursor,
+		Worlds: map[string]*registry.World{"4": w},
+	}))
+
+	loaded, err := loadRegistryCache(path)
+	require.NoError(t, err)
+	assert.Equal(t, w, loaded.Worlds["4"])
+}
+
 // A cursor of zero and no cursor at all are different requests — the client
 // takes a POINTER for exactly that reason — so the file has to be able to say
 // both.

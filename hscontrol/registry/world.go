@@ -2,6 +2,7 @@ package registry
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 )
 
@@ -71,8 +72,13 @@ type World struct {
 	Computer bool `json:"computer,omitempty"`
 }
 
-// RendererVersion1 is the only World shape this head understands.
-const RendererVersion1 = 1
+// RendererVersion1 and RendererVersion2 are the World shapes this head
+// understands. v1 carries per-port filter lists; v2 adds inclusive port ranges
+// and optional IP protocol lists.
+const (
+	RendererVersion1 = 1
+	RendererVersion2 = 2
+)
 
 // Name is a node's label inside one organization. A node holding grants in
 // several organizations is named separately in each, and Names is in the same
@@ -104,13 +110,38 @@ type Record struct {
 	Type string `json:"type,omitempty"`
 }
 
+// PortRange is an inclusive [first, last] port range on a v2 World filter.
+type PortRange [2]int
+
+// UnmarshalJSON requires a two-element JSON array so a malformed range is
+// rejected rather than silently zero-filled or truncated.
+func (r *PortRange) UnmarshalJSON(data []byte) error {
+	var elems []int
+	if err := json.Unmarshal(data, &elems); err != nil {
+		return err
+	}
+
+	if len(elems) != 2 {
+		return fmt.Errorf("registry: port range must have 2 elements, got %d", len(elems))
+	}
+
+	r[0], r[1] = elems[0], elems[1]
+
+	return nil
+}
+
 // Filter is one rendered path: a /128 source, a /128 destination, and the
-// ports it may reach. Every edge comes from a reach grant and from nothing
-// else, so an empty Ports list is a path to no port rather than a path to any.
+// ports (and optional IP protocols) it may reach. In v1, Ports lists single
+// port numbers; in v2, PortRanges lists inclusive [first, last] ranges and
+// Protos optionally restricts IP protocol numbers (omitted means TCP, UDP, and
+// ICMPv6, matching [tailcfg.FilterRule.IPProto]). An empty port list is a path
+// to no port rather than a path to any.
 type Filter struct {
-	Src   string `json:"src"`
-	Dst   string `json:"dst"`
-	Ports []int  `json:"ports"`
+	Src        string      `json:"src"`
+	Dst        string      `json:"dst"`
+	Ports      []int       `json:"ports,omitempty"`
+	PortRanges []PortRange `json:"port_ranges,omitempty"`
+	Protos     []int       `json:"protos,omitempty"`
 }
 
 // Change is one event on the change stream: which change, whose World, and

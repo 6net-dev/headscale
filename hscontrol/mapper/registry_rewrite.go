@@ -378,11 +378,12 @@ func (m *mapper) peerWorld(nodeID types.NodeID) (*registry.World, peerFate) {
 // A document whose shape we do not know is one we cannot enforce, and
 // enforcing it wrongly is worse than serving nothing.
 func supportedWorld(world *registry.World) error {
-	if world.RendererVersion != registry.RendererVersion1 {
+	switch world.RendererVersion {
+	case registry.RendererVersion1, registry.RendererVersion2:
+		return nil
+	default:
 		return fmt.Errorf("%w: %d", errUnsupportedWorld, world.RendererVersion)
 	}
-
-	return nil
 }
 
 // errUnsupportedWorld is an ANSWER rather than an outage: reading the document
@@ -789,14 +790,23 @@ func applyWorldFilters(resp *tailcfg.MapResponse, world *registry.World) {
 			continue
 		}
 
-		ports := portRanges(f)
+		ports := portRangesForVersion(world.RendererVersion, f)
 
 		// An empty ports list is a path to NO port, and renders nothing.
 		if len(ports) == 0 {
 			continue
 		}
 
-		rules = append(rules, tailcfg.FilterRule{SrcIPs: []string{f.Src}, DstPorts: ports})
+		protos, ok := filterProtos(world.RendererVersion, f)
+		if !ok {
+			continue
+		}
+
+		rules = append(rules, tailcfg.FilterRule{
+			SrcIPs:   []string{f.Src},
+			DstPorts: ports,
+			IPProto:  protos,
+		})
 	}
 
 	resp.PacketFilters = map[string][]tailcfg.FilterRule{"base": rules}
@@ -820,11 +830,35 @@ func readablePath(f registry.Filter) bool {
 	return true
 }
 
-// portRanges is one single-port range per port the path names, at the path's
-// destination. A number outside the range a port number has is a rendering
-// fault: it is dropped and logged, because widening or narrowing it would be
-// this head inventing a rule Gentility did not write.
-func portRanges(f registry.Filter) []tailcfg.NetPortRange {
+// portRangesForVersion decodes a filter's ports according to its World shape.
+// In v1 each integer in Ports is a single-port range; in v2 each entry in
+// PortRanges is an inclusive [first, last] range. Out-of-bounds or inverted
+// entries are dropped and logged rather than guessed at.
+func portRangesForVersion(version int, f registry.Filter) []tailcfg.NetPortRange {
+	if version == registry.RendererVersion2 {
+		ranges := make([]tailcfg.NetPortRange, 0, len(f.PortRanges))
+
+		for _, pr := range f.PortRanges {
+			first, last := pr[0], pr[1]
+			if first < 0 || last < 0 || first > math.MaxUint16 || last > math.MaxUint16 || first > last {
+				log.Warn().
+					Int("first", first).
+					Int("last", last).
+					Str("dst", f.Dst).
+					Msg("world filter named an invalid port range")
+
+				continue
+			}
+
+			ranges = append(ranges, tailcfg.NetPortRange{
+				IP:    f.Dst,
+				Ports: tailcfg.PortRange{First: uint16(first), Last: uint16(last)},
+			})
+		}
+
+		return ranges
+	}
+
 	ranges := make([]tailcfg.NetPortRange, 0, len(f.Ports))
 
 	for _, port := range f.Ports {
@@ -844,6 +878,37 @@ func portRanges(f registry.Filter) []tailcfg.NetPortRange {
 	}
 
 	return ranges
+}
+
+// filterProtos extracts the IP protocol numbers for a v2 filter. An empty list
+// means nil (TCP, UDP, and ICMPv6). If a non-empty list contains only invalid
+// protocol numbers, ok is false so the rule is dropped rather than widened to
+// nil.
+func filterProtos(version int, f registry.Filter) ([]int, bool) {
+	if version != registry.RendererVersion2 || len(f.Protos) == 0 {
+		return nil, true
+	}
+
+	protos := make([]int, 0, len(f.Protos))
+
+	for _, p := range f.Protos {
+		if p < 1 || p > math.MaxUint8 {
+			log.Warn().
+				Int("proto", p).
+				Str("dst", f.Dst).
+				Msg("world filter named an IP protocol outside 1..255")
+
+			continue
+		}
+
+		protos = append(protos, p)
+	}
+
+	if len(protos) == 0 {
+		return nil, false
+	}
+
+	return protos, true
 }
 
 // applyWorldDERPMap installs the relays Gentility renders from config

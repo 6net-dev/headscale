@@ -2,6 +2,7 @@ package registry
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 )
@@ -110,6 +111,10 @@ type Record struct {
 	Type string `json:"type,omitempty"`
 }
 
+// ErrInvalidPortRange is returned when a World v2 port range JSON array does
+// not have exactly two elements.
+var ErrInvalidPortRange = errors.New("registry: port range must have 2 elements")
+
 // PortRange is an inclusive [first, last] port range on a v2 World filter.
 type PortRange [2]int
 
@@ -117,12 +122,13 @@ type PortRange [2]int
 // rejected rather than silently zero-filled or truncated.
 func (r *PortRange) UnmarshalJSON(data []byte) error {
 	var elems []int
-	if err := json.Unmarshal(data, &elems); err != nil {
+	err := json.Unmarshal(data, &elems)
+	if err != nil {
 		return err
 	}
 
 	if len(elems) != 2 {
-		return fmt.Errorf("registry: port range must have 2 elements, got %d", len(elems))
+		return fmt.Errorf("%w, got %d", ErrInvalidPortRange, len(elems))
 	}
 
 	r[0], r[1] = elems[0], elems[1]

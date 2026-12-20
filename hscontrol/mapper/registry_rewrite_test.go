@@ -1058,13 +1058,13 @@ func TestRewriteKeepsTheReadablePathsBesideABrokenOne(t *testing.T) {
 	assert.Equal(t, tailcfg.PortRange{First: 8443, Last: 8443}, rules[0].DstPorts[0].Ports)
 }
 
-func worldV2(headNodeID, org, label string, addrs []string, filters ...registry.Filter) *registry.World {
+func worldV2(headNodeID, label string, addrs []string, filters ...registry.Filter) *registry.World {
 	return &registry.World{
 		RendererVersion: registry.RendererVersion2,
 		Revision:        1,
 		HeadNodeID:      headNodeID,
 		Addresses:       addrs,
-		Names:           []registry.Name{{Org: org, Label: label}},
+		Names:           []registry.Name{{Org: "acme", Label: label}},
 		Filters:         filters,
 	}
 }
@@ -1072,7 +1072,7 @@ func worldV2(headNodeID, org, label string, addrs []string, filters ...registry.
 func filterRulesV2(t *testing.T, filters ...registry.Filter) []tailcfg.FilterRule {
 	t.Helper()
 
-	self := worldV2("1", "acme", "n1", []string{selfAddr}, filters...)
+	self := worldV2("1", "n1", []string{selfAddr}, filters...)
 	store := newFakeWorlds(map[string]*registry.World{"1": self})
 	resp := &tailcfg.MapResponse{
 		Node:          worldNode(1, "100.64.0.1"),
@@ -1134,7 +1134,7 @@ func TestRewriteV2FailsClosedOnInvalidRangesOrProtos(t *testing.T) {
 }
 
 func TestRewriteV2PeerVisibilityFromPortRangeFilters(t *testing.T) {
-	self := worldV2("1", "acme", "n1", []string{selfAddr},
+	self := worldV2("1", "n1", []string{selfAddr},
 		registry.Filter{
 			Src:        selfAddr + "/128",
 			Dst:        reachedAddr + "/128",
@@ -1142,8 +1142,8 @@ func TestRewriteV2PeerVisibilityFromPortRangeFilters(t *testing.T) {
 			Protos:     []int{58},
 		},
 	)
-	reached := worldV2("2", "acme", "n2", []string{reachedAddr})
-	unreached := worldV2("3", "acme", "n3", []string{unreachedddr})
+	reached := worldV2("2", "n2", []string{reachedAddr})
+	unreached := worldV2("3", "n3", []string{unreachedddr})
 
 	store := newFakeWorlds(map[string]*registry.World{"1": self, "2": reached, "3": unreached})
 	resp := &tailcfg.MapResponse{
@@ -1160,8 +1160,8 @@ func TestRewriteV2PeerVisibilityFromPortRangeFilters(t *testing.T) {
 
 func TestPortRangeUnmarshalRejectsWrongArity(t *testing.T) {
 	var f registry.Filter
-	assert.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80]]}`), &f))
-	assert.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80,81,82]]}`), &f))
+	require.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80]]}`), &f))
+	require.Error(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80,81,82]]}`), &f))
 	require.NoError(t, json.Unmarshal([]byte(`{"src":"a","dst":"b","port_ranges":[[80,443]],"protos":[6]}`), &f))
 	assert.Equal(t, []registry.PortRange{{80, 443}}, f.PortRanges)
 	assert.Equal(t, []int{6}, f.Protos)

@@ -71,6 +71,76 @@ func TestUnreadyConnectionDefersBroadcastsUntilInitialMap(t *testing.T) {
 	}
 }
 
+// TestANodeWithNoConnectionIsBuiltNoMap pins that a change for a node the
+// batcher still holds after its last session ended builds nothing, and that the
+// same change is built and delivered once the node has a connection again.
+//
+// The first half has no mapper to build with: building would fail with
+// [ErrMapperNil], so a change that returns no error was not built.
+func TestANodeWithNoConnectionIsBuiltNoMap(t *testing.T) {
+	testData, cleanup := setupBatcherWithTestData(t, NewBatcherAndMapper, 1, 2, normalBufferSize)
+	defer cleanup()
+
+	batcher := testData.Batcher.Batcher
+	peerNode := &testData.Nodes[0]
+	targetNode := &testData.Nodes[1]
+
+	added := change.NodeAdded(peerNode.n.ID)
+	connection := func(id string) *connectionEntry {
+		return &connectionEntry{
+			id:      id,
+			c:       targetNode.ch,
+			version: tailcfg.CapabilityVersion(100),
+			created: time.Now(),
+		}
+	}
+
+	unbuildable := newMultiChannelNodeConn(targetNode.n.ID, nil)
+
+	err := unbuildable.change(added)
+	if err != nil {
+		t.Fatalf("change on a node with no connection: %v", err)
+	}
+
+	unbuildable.addConnection(connection("test-unbuildable"))
+
+	err = unbuildable.change(added)
+	if !errors.Is(err, ErrMapperNil) {
+		t.Fatalf("change on a node with a connection: want ErrMapperNil, got %v", err)
+	}
+
+	// With a mapper and a connection the change is built and delivered.
+	nc := newMultiChannelNodeConn(targetNode.n.ID, batcher.mapper)
+	batcher.nodes.Store(targetNode.n.ID, nc)
+
+	err = nc.change(added)
+	if err != nil {
+		t.Fatalf("change on a node with no connection: %v", err)
+	}
+
+	select {
+	case resp := <-targetNode.ch:
+		t.Fatalf("a node with no connection was sent a frame: %+v", resp)
+	default:
+	}
+
+	nc.addConnection(connection("test-back"))
+
+	err = nc.change(added)
+	if err != nil {
+		t.Fatalf("change on a node with a connection: %v", err)
+	}
+
+	select {
+	case resp := <-targetNode.ch:
+		if len(resp.PeersChanged) == 0 {
+			t.Fatalf("expected PeersChanged once connected, got %+v", resp)
+		}
+	default:
+		t.Fatal("the connected node did not receive the change")
+	}
+}
+
 // TestSyncInitialMapNoPhantomPeersOnTimeout ensures the synchronous initial-map
 // path does not record peers as sent until the map is actually delivered. When
 // the AddNode channel send times out, the client received nothing, so

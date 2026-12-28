@@ -491,6 +491,17 @@ func (mc *multiChannelNodeConn) computePeerDiff(currentPeers []tailcfg.NodeID) [
 }
 
 // change applies a change to all active connections for the node.
+//
+// A node with no connection is built nothing: the batcher keeps a node for
+// [offlineNodeCleanupThreshold] after its last session ends, and a map built
+// for it in that time has nowhere to go. Nothing is lost by not building it.
+// [Batcher.AddNode] registers a connection before it generates that
+// connection's initial map, so a connection arriving after this check is
+// served a full map built from state at least as new as this change.
 func (mc *multiChannelNodeConn) change(r change.Change) error {
+	if !mc.hasActiveConnections() {
+		return nil
+	}
+
 	return handleNodeChange(mc, mc.mapper, r)
 }

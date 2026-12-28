@@ -1663,3 +1663,65 @@ func TestTheReaderReadsEightAtATime(t *testing.T) {
 	assert.Equal(t, worldReaders, b.store.peakInFlight())
 	assert.Equal(t, nodes, b.store.totalCalls())
 }
+
+// # A read answered with the stream down
+//
+// With the stream down, a read the registry answers, with a World or with its
+// own word that there is none, is signalled, once however many are answered, so
+// that whoever follows the stream can ask for it again. A refusal is not that,
+// a read nothing answered is not that, and with the stream up nothing is
+// signalled at all.
+func TestAReadAnsweredWithTheStreamDownIsSignalled(t *testing.T) {
+	signalled := func(b *bench) bool {
+		select {
+		case <-b.s.answered:
+			return true
+		default:
+			return false
+		}
+	}
+
+	read := func(b *bench, id uint64, revision int64) {
+		b.s.changed(types.NodeID(id), revision)
+		b.s.reads.Wait()
+	}
+
+	t.Run("a World", func(t *testing.T) {
+		b := newBench(t, gatewayAndTwo()...).hold()
+
+		read(b, 2, 2)
+		read(b, 3, 2)
+
+		assert.True(t, signalled(b))
+		assert.False(t, signalled(b), "two answers are one signal")
+	})
+
+	t.Run("the registry's word that there is no World", func(t *testing.T) {
+		b := newBench(t, gatewayAndTwo()...).hold()
+
+		b.store.fail("2", registry.ErrNotRendered)
+		read(b, 2, 2)
+
+		assert.True(t, signalled(b))
+	})
+
+	t.Run("not a refusal, and not a read nothing answered", func(t *testing.T) {
+		for _, err := range []error{registry.ErrRateLimited, errRegistryDown, &registry.StatusError{Status: 503}} {
+			b := newBench(t, gatewayAndTwo()...).hold()
+
+			b.store.fail("2", err)
+			read(b, 2, 2)
+
+			assert.False(t, signalled(b), "%v", err)
+		}
+	})
+
+	t.Run("not with the stream up", func(t *testing.T) {
+		b := newBench(t, gatewayAndTwo()...).hold()
+		b.s.feedConnected(true)
+
+		read(b, 2, 2)
+
+		assert.False(t, signalled(b))
+	})
+}

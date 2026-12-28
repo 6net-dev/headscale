@@ -17,15 +17,21 @@ import (
 
 const testBearer = "overlay-head-shared-secret-marker" //nolint:gosec // test marker, not a real credential
 
-func TestWorldDistinguishesExplicitRemoval(t *testing.T) {
+// A 404 on world is three different things, told apart by the body: the
+// registry saying the node is removed, the registry saying it does not know
+// the node, and something that is not the registry's answer about the node at
+// all. Only the first two are answers.
+func TestWorldTellsItsThreeNotFoundsApart(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		body    string
-		removed bool
+		name string
+		body string
+		want error
 	}{
-		{"removed", `{"error":"removed"}`, true},
-		{"unknown", `{"error":"unknown_node"}`, false},
-		{"html", `<html>Not found</html>`, false},
+		{"removed", `{"error":"removed"}`, ErrRemoved},
+		{"unknown", `{"error":"unknown_node"}`, ErrUnknownNode},
+		{"html", `<html>Not found</html>`, nil},
+		{"some other refusal", `{"error":"not_found"}`, nil},
+		{"empty", ``, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -36,14 +42,48 @@ func TestWorldDistinguishesExplicitRemoval(t *testing.T) {
 			_, err := client.World(t.Context(), "3")
 			require.Error(t, err)
 
-			if tc.removed {
-				require.NotErrorIs(t, err, ErrUnknownNode)
-				require.EqualError(t, err, "registry: removed node")
-			} else {
-				require.ErrorIs(t, err, ErrUnknownNode)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+
+				return
 			}
+
+			require.NotErrorIs(t, err, ErrUnknownNode)
+			require.NotErrorIs(t, err, ErrRemoved)
+
+			var status *StatusError
+			require.ErrorAs(t, err, &status)
+			assert.Equal(t, http.StatusNotFound, status.Status)
 		})
 	}
+}
+
+// Every status this channel has no meaning for is a [StatusError] carrying it:
+// something answered, and not about the node. A request nothing answered is
+// not one.
+func TestWorldReportsAnUnexpectedStatusAsOne(t *testing.T) {
+	for _, code := range []int{http.StatusGone, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(code)
+			})
+
+			_, err := client.World(t.Context(), "3")
+
+			var status *StatusError
+			require.ErrorAs(t, err, &status)
+			assert.Equal(t, code, status.Status)
+			assert.Equal(t, fmt.Sprintf("registry: world returned %d", code), err.Error())
+		})
+	}
+
+	unanswered := New("http://127.0.0.1:1", "secret")
+
+	_, err := unanswered.World(t.Context(), "3")
+	require.Error(t, err)
+
+	var status *StatusError
+	assert.NotErrorAs(t, err, &status)
 }
 
 func TestChangePreservesRemovalAndUnknownKinds(t *testing.T) {
@@ -142,7 +182,7 @@ func TestWorldEscapesTheHeadNodeIDInThePath(t *testing.T) {
 	})
 
 	_, err := client.World(t.Context(), "3/../7")
-	require.ErrorIs(t, err, ErrUnknownNode)
+	require.Error(t, err)
 	assert.Equal(t, "/overlay/head/world/3%2F..%2F7", gotPath)
 }
 
@@ -152,7 +192,6 @@ func TestWorldStatuses(t *testing.T) {
 		status int
 		want   error
 	}{
-		{"unknown or revoked node", http.StatusNotFound, ErrUnknownNode},
 		{"nothing rendered yet", http.StatusConflict, ErrNotRendered},
 		{"not the head", http.StatusUnauthorized, ErrUnauthorized},
 		{"too many calls", http.StatusTooManyRequests, ErrRateLimited},

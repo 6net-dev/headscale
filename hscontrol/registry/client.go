@@ -83,7 +83,10 @@ var (
 	// ErrRateLimited: 429.
 	ErrRateLimited = errors.New("registry: too many calls")
 
-	// ErrUnknownNode: an unrecognized 404 on world or rotate. Not removal authority.
+	// ErrUnknownNode: a world 404 that says so in Gentility's own words
+	// (`unknown_node`), or any 404 on rotate. Not removal authority. A world
+	// 404 that says nothing this head recognises is a [StatusError]: it may
+	// not be Gentility's answer about the node at all.
 	ErrUnknownNode = errors.New("registry: unknown node")
 
 	// ErrRemoved: a world 404 explicitly identifies a revoked node.
@@ -129,6 +132,21 @@ var (
 	// horizon itself with errors.As on [BehindHorizonError].
 	ErrBehindHorizon = errors.New("registry: cursor behind the compaction horizon")
 )
+
+// StatusError is an HTTP answer this channel has no meaning for: a 5xx, a 410
+// on world, a 404 that is not in Gentility's words. Something answered, and
+// what it said is not an answer about the node. A caller that has to tell
+// "the registry is there and is not giving this" from "the registry cannot be
+// reached" matches it with errors.As; a request that never got an answer is
+// never one of these.
+type StatusError struct {
+	Call   string
+	Status int
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("registry: %s returned %d", e.Call, e.Status)
+}
 
 // BehindHorizonError is the 410 the change stream answers a cursor below the
 // compaction horizon with. It carries the horizon so the head can say how far
@@ -233,12 +251,19 @@ func (c *Client) World(ctx context.Context, headNodeID string) (*World, error) {
 			Error string `json:"error"`
 		}
 
+		// Both refusals are read out of the body, because a 404 is also
+		// what a proxy, a wrong path or a half-started server answers,
+		// and neither of those knows anything about the node.
 		err := decodeDocument(resp, &refusal)
 		if err == nil && refusal.Error == "removed" {
 			return nil, ErrRemoved
 		}
 
-		return nil, ErrUnknownNode
+		if err == nil && refusal.Error == "unknown_node" {
+			return nil, ErrUnknownNode
+		}
+
+		return nil, &StatusError{Call: "world", Status: resp.StatusCode}
 	case http.StatusConflict:
 		return nil, ErrNotRendered
 	default:
@@ -313,8 +338,8 @@ func (c *Client) Rotate(ctx context.Context, rot Rotation) error {
 // ChangeHandler is what a caller does with the stream.
 //
 // Connected is called once each time the stream opens, BEFORE any event.
-// The caller attempts an owed recovery sweep here; ordinary cursor resumes
-// need no sweep. A partial sweep must not prevent event delivery.
+// The caller hands over an owed recovery sweep here; ordinary cursor resumes
+// need no sweep. It must not wait for the sweep: nothing is read past it.
 // Changed is called for each event, in seq order.
 //
 // Both are called on the goroutine that called [Client.Changes], so neither
@@ -402,9 +427,9 @@ func (c *Client) Changes(ctx context.Context, since *int64, h ChangeHandler) err
 		return c.common(resp, "changes")
 	}
 
-	// Before the watchdog, not after: Connected full-refreshes every cached
-	// World, and no line can arrive while it runs, so a slow refresh would
-	// otherwise trip a stream that has done nothing wrong.
+	// Before the watchdog, not after: no line can arrive while Connected
+	// runs, so a slow one would otherwise trip a stream that has done
+	// nothing wrong.
 	if h.Connected != nil {
 		err := h.Connected()
 		if err != nil {
@@ -580,7 +605,7 @@ func (c *Client) common(resp *http.Response, call string) error {
 	case http.StatusUnprocessableEntity:
 		return ErrInvalidRequest
 	default:
-		return fmt.Errorf("registry: %s returned %d", call, resp.StatusCode)
+		return &StatusError{Call: call, Status: resp.StatusCode}
 	}
 }
 

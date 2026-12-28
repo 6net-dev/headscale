@@ -96,6 +96,10 @@ func fileHolds(path string, revision int64) func() bool {
 // event writes the node's last World with the mark that it is owed a read; if
 // the read's answer were not written too, a head restarted before the next
 // event would start on the World the read had already replaced.
+//
+// The stream here connects once and stays connected, saying nothing: a
+// connect writes the file too, and a stream that kept reconnecting would
+// write it whether or not the landed read did.
 func TestRunnerWritesTheFileWhenAReadLands(t *testing.T) {
 	for name, throttle := range map[string]time.Duration{"at once": 0, "inside the throttle": 300 * time.Millisecond} {
 		t.Run(name, func(t *testing.T) {
@@ -106,16 +110,26 @@ func TestRunnerWritesTheFileWhenAReadLands(t *testing.T) {
 			cache := newFakeWorldCache()
 			cache.land(7)
 
-			runner, _ := testRunner(t, server, cache, path)
+			runner := newRegistryRunner(
+				registry.New(server.URL, "secret", registry.WithIdleTimeout(time.Minute)),
+				cache,
+				path,
+			)
 			runner.saveEvery = throttle
 			run(t, runner)
 
 			waitFor(t, "the first write", fileHolds(path, 7))
+			waitFor(t, "the stream to connect", func() bool { return len(gentility.sinces()) == 1 })
 
 			// Nothing arrives on the stream from here on.
 			cache.land(8)
 
 			waitFor(t, "the landed read to reach the file", fileHolds(path, 8))
+
+			cache.land(9)
+
+			waitFor(t, "the next landed read to reach the file", fileHolds(path, 9))
+			assert.Len(t, gentility.sinces(), 1, "and the stream never connected again")
 		})
 	}
 }
@@ -258,21 +272,30 @@ func TestRunnerTellsTheCacheWhichNodesTheHeadHas(t *testing.T) {
 }
 
 // What the file says of the nodes the registry was refusing reaches the cache
-// at boot, so that a restart does not start the grace again.
+// at boot, so that a restart does not start the grace again: how much was
+// counted against each, the refused reads time may still be running on from,
+// and when all of it was written down.
 func TestRunnerHandsTheCacheWhatWasRefusedAndClosed(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.json")
-	began := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
+	last := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
 
 	require.NoError(t, os.WriteFile(path, []byte(`{"cursor":41,"sweep_owed":false,`+
 		`"worlds":{"3":{"renderer_version":1,"revision":7,"head_node_id":"3"}},`+
-		`"changed":{"3":8},"refused_since":{"3":"2026-12-29T01:02:03Z"},"closed":["3"]}`), 0o600))
+		`"changed":{"3":8,"4":0},`+
+		`"refused":{"3":{"counted_ms":31500,"last":"2026-12-29T01:02:03Z"},"4":{"counted_ms":2000}},`+
+		`"refused_last":"2026-12-29T01:02:04Z","refused_as_of":"2026-12-29T01:02:05Z","closed":["3"]}`), 0o600))
 
 	cache := newFakeWorldCache()
 	runner := newRegistryRunner(nil, cache, path)
 	runner.restore()
 
-	assert.Equal(t, map[types.NodeID]int64{3: 8}, cache.loadedMarks.Changed)
-	assert.Equal(t, map[types.NodeID]time.Time{3: began}, cache.loadedMarks.Refused)
+	assert.Equal(t, map[types.NodeID]int64{3: 8, 4: 0}, cache.loadedMarks.Changed)
+	assert.Equal(t, map[types.NodeID]mapper.WorldRefusal{
+		3: {Counted: 31500 * time.Millisecond, Last: last},
+		4: {Counted: 2 * time.Second},
+	}, cache.loadedMarks.Refused)
+	assert.Equal(t, last.Add(time.Second), cache.loadedMarks.Refusing)
+	assert.Equal(t, last.Add(2*time.Second), cache.loadedMarks.At)
 	assert.Equal(t, []types.NodeID{3}, cache.loadedMarks.Closed)
 }
 

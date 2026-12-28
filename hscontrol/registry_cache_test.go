@@ -190,24 +190,27 @@ func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 	// What this head writes, read as the head before it reads a cache: the
 	// same three fields, and nothing else.
 	cursor := int64(42)
-	began := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
+	last := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
+	written := mapper.WorldMarks{
+		Changed: map[types.NodeID]int64{4: 9, 5: 2, 6: 0},
+		Refused: map[types.NodeID]mapper.WorldRefusal{
+			4: {Counted: 31500 * time.Millisecond, Last: last},
+			5: {Counted: 20 * time.Second},
+			6: {Last: last.Add(time.Second)},
+		},
+		Closed:   []types.NodeID{4},
+		Refusing: last.Add(2 * time.Second),
+		At:       last.Add(3 * time.Second),
+	}
 	require.NoError(t, saveRegistryCache(path, registryCacheOf(
 		map[types.NodeID]*registry.World{3: cachedWorld("3"), 4: cachedWorld("4"), 5: cachedWorld("5")},
-		mapper.WorldMarks{
-			Changed: map[types.NodeID]int64{4: 9, 5: 2},
-			Refused: map[types.NodeID]time.Time{4: began, 5: began.Add(20 * time.Second)},
-			Closed:  []types.NodeID{4},
-		},
+		written,
 		&cursor,
 	)))
 
 	loaded, err = loadRegistryCache(path)
 	require.NoError(t, err)
-	assert.Equal(t, mapper.WorldMarks{
-		Changed: map[types.NodeID]int64{4: 9, 5: 2},
-		Refused: map[types.NodeID]time.Time{4: began, 5: began.Add(20 * time.Second)},
-		Closed:  []types.NodeID{4},
-	}, loaded.marks())
+	assert.Equal(t, written, loaded.marks())
 
 	blob, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -230,7 +233,45 @@ func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 		Changed map[string]int64 `json:"changed"`
 	}
 	require.NoError(t, json.Unmarshal(blob, &between))
-	assert.Equal(t, map[string]int64{"4": 9, "5": 2}, between.Changed)
+	assert.Equal(t, map[string]int64{"4": 9, "5": 2, "6": 0}, between.Changed)
+
+	// The file says what was counted in whole milliseconds and the times in
+	// UTC, under these names.
+	var spelled map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(blob, &spelled))
+	assert.JSONEq(t, `{"4":{"counted_ms":31500,"last":"2026-12-29T01:02:03Z"},`+
+		`"5":{"counted_ms":20000},"6":{"counted_ms":0,"last":"2026-12-29T01:02:04Z"}}`,
+		string(spelled["refused"]))
+	assert.JSONEq(t, `"2026-12-29T01:02:05Z"`, string(spelled["refused_last"]))
+	assert.JSONEq(t, `"2026-12-29T01:02:06Z"`, string(spelled["refused_as_of"]))
+	assert.JSONEq(t, `["4"]`, string(spelled["closed"]))
+
+	// The head's own last refused read is written with when it was taken
+	// even when no node has anything counted yet.
+	require.NoError(t, saveRegistryCache(path, registryCacheOf(nil, mapper.WorldMarks{
+		Changed:  map[types.NodeID]int64{4: 9},
+		Refused:  map[types.NodeID]mapper.WorldRefusal{},
+		Refusing: last,
+		At:       last.Add(time.Second),
+	}, &cursor)))
+
+	loaded, err = loadRegistryCache(path)
+	require.NoError(t, err)
+	assert.Equal(t, last, loaded.marks().Refusing)
+	assert.Equal(t, last.Add(time.Second), loaded.marks().At)
+
+	// And so is what is counted against a node when the head's own last
+	// refused read is not.
+	require.NoError(t, saveRegistryCache(path, registryCacheOf(nil, mapper.WorldMarks{
+		Changed: map[types.NodeID]int64{4: 9},
+		Refused: map[types.NodeID]mapper.WorldRefusal{4: {Counted: time.Second, Last: last}},
+		At:      last.Add(time.Second),
+	}, &cursor)))
+
+	loaded, err = loadRegistryCache(path)
+	require.NoError(t, err)
+	assert.True(t, loaded.marks().Refusing.IsZero())
+	assert.Equal(t, last.Add(time.Second), loaded.marks().At)
 
 	// A file with nothing named, refused or closed carries none of the
 	// fields at all.
@@ -239,16 +280,19 @@ func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 	blob, err = os.ReadFile(path)
 	require.NoError(t, err)
 	assert.NotContains(t, string(blob), "changed")
-	assert.NotContains(t, string(blob), "refused_since")
+	assert.NotContains(t, string(blob), "refused")
 	assert.NotContains(t, string(blob), "closed")
 
 	// An id that is not one is dropped, and the rest are kept.
 	marks := registryCache{
-		Closed:       []string{"four", "4"},
-		RefusedSince: map[string]time.Time{"five": began, "5": began},
+		Closed: []string{"four", "4"},
+		Refused: map[string]cachedRefusal{
+			"five": {CountedMS: 1000, Last: last},
+			"5":    {CountedMS: 2000, Last: last},
+		},
 	}.marks()
 	assert.Equal(t, []types.NodeID{4}, marks.Closed)
-	assert.Equal(t, map[types.NodeID]time.Time{5: began}, marks.Refused)
+	assert.Equal(t, map[types.NodeID]mapper.WorldRefusal{5: {Counted: 2 * time.Second, Last: last}}, marks.Refused)
 }
 
 // An id the file carries that is not a head node id is dropped rather than

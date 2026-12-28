@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1899,4 +1900,1045 @@ func TestTheStoreRunsOnWhatWasConfigured(t *testing.T) {
 	assert.Equal(t, worldReadPace, never.worlds.pace)
 
 	assert.Nil(t, newMapper(&types.Config{}, nil).worlds, "no registry, no store")
+}
+
+// # What a restart counts
+//
+// restarted is a head started, `down` after another stopped, on what that one
+// wrote to its disk as it stopped, and facing the same registry.
+func restarted(t *testing.T, from *bench, down time.Duration) *bench {
+	t.Helper()
+
+	worlds, marks := from.s.snapshot()
+
+	b := newBench(t)
+	b.store = from.store
+	b.s.source = from.store
+	b.tick.advance(from.tick.now().Add(down).Sub(b.tick.now()))
+	b.s.load(worlds, marks)
+	b.s.feedConnected(true)
+
+	return b
+}
+
+// closesIn runs a bench until a node is closed and answers how long that
+// took, or a minute if it was not closed in one.
+func closesIn(b *bench, nodeID types.NodeID) time.Duration {
+	b.t.Helper()
+
+	step := 250 * time.Millisecond
+
+	for took := time.Duration(0); took < time.Minute; took += step {
+		if b.closed(nodeID) {
+			return took
+		}
+
+		b.run(step)
+	}
+
+	return time.Minute
+}
+
+// The registry refuses one read of a node's changed World and then goes away
+// for two minutes. The head is restarted. Nothing but that one refusal was
+// ever counted, so the node is not closed when the head starts, is not closed
+// by ten minutes more of a registry that is away, and has the whole grace
+// still to run if the registry then refuses.
+func TestARestartDoesNotCountTheTimeSinceARefusal(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	b.store.fail("2", errLimited)
+	b.s.changed(2, 2)
+	b.s.reads.Wait()
+	require.Equal(t, 1, b.store.callsFor("2"), "one refusal")
+
+	b.store.failEvery(errRegistryDown)
+	b.run(2 * time.Minute)
+	require.False(t, b.closed(2))
+
+	next := restarted(t, b, time.Second)
+	assert.False(t, next.closed(2), "as the head starts")
+
+	next.run(10 * time.Minute)
+	assert.False(t, next.closed(2), "ten minutes on")
+
+	next.store.failEvery(nil)
+
+	after := closesIn(next, 2)
+	t.Logf("refused again after the restart, the node is closed after %s", after)
+	assert.GreaterOrEqual(t, after, 30*time.Second, "the whole grace was still to run")
+	assert.LessOrEqual(t, after, 36*time.Second, "from the first read it refuses, which is within five seconds")
+}
+
+// Three thousand nodes are named, the registry refuses for one second and
+// then answers everything. A minute later most are still waiting their turn,
+// with a second of refusal counted against each, and the head is restarted.
+// None is closed as it starts and none is closed afterwards: what was counted
+// is a second, however long ago it was.
+func TestARestartClosesNoNodeThatWasWaitingItsTurn(t *testing.T) {
+	const nodes = 3000
+
+	b := crowd(t, nodes).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	b.store.failEvery(errLimited)
+
+	for id := 1; id <= nodes; id++ {
+		b.s.changed(types.NodeID(id), 2) //nolint:gosec // test node ids are small
+	}
+
+	b.run(time.Second)
+
+	for id := 1; id <= nodes; id++ {
+		b.store.give(at(b.store.worlds[registry.NodeID(uint64(id))], 2))
+	}
+
+	b.store.failEvery(nil)
+	b.run(time.Minute)
+
+	closed := func(b *bench) int {
+		n := 0
+
+		for id := 1; id <= nodes; id++ {
+			if b.closed(types.NodeID(id)) { //nolint:gosec // test node ids are small
+				n++
+			}
+		}
+
+		return n
+	}
+
+	_, marks := b.s.snapshot()
+	require.Zero(t, closed(b), "none closed before the restart")
+	require.Greater(t, len(marks.Changed), 2000, "most are still to be read")
+	require.NotEmpty(t, marks.Refused, "with what was counted against them written down")
+
+	for nodeID, refusal := range marks.Refused {
+		require.LessOrEqual(t, refusal.Counted, 2*time.Second, "node %d", nodeID)
+	}
+
+	next := restarted(t, b, 10*time.Second)
+	require.Zero(t, closed(next), "none closed as the head starts")
+
+	for range 420 {
+		next.run(time.Second)
+		require.Zero(t, closed(next))
+	}
+
+	_, marks = next.s.snapshot()
+	assert.Empty(t, marks.Changed, "and every one has been read")
+}
+
+// The registry has refused a node's changed World for twenty seconds when the
+// head stops, and is still refusing when it starts.
+//
+// What was counted is carried, so the node has ten seconds of the grace left
+// and not thirty. The time the head was down is not counted, however long it
+// was, with one exception: the head stopped inside the gap its last refused
+// read left open, and the first refused read after the restart closes that
+// gap as it would have with no restart, for five seconds at most. A head
+// whose last word from the registry was not a refusal left no gap open, and
+// neither did one whose file is stamped with a time still to come.
+func TestARestartCarriesWhatWasCountedAndOneGapAtMost(t *testing.T) {
+	refusedFor := func(b *bench, nodeID types.NodeID) time.Duration {
+		b.s.mu.Lock()
+		defer b.s.mu.Unlock()
+
+		return b.s.refusedFor(b.s.entries[nodeID])
+	}
+
+	// twenty is a head that has been refused node 2's World for twenty
+	// seconds, with a node nobody has asked about named beside it.
+	twenty := func(t *testing.T) *bench {
+		t.Helper()
+
+		b := newBench(t, gatewayAndTwo()...).hold()
+		b.s.feedConnected(true)
+		b.run(time.Second)
+
+		b.store.fail("2", errLimited)
+		b.s.changed(2, 2)
+		b.run(20 * time.Second)
+		require.False(t, b.closed(2))
+		require.InDelta(t, 20, refusedFor(b, 2).Seconds(), 3, "refused reads up to five seconds apart")
+
+		return b
+	}
+
+	for name, tc := range map[string]struct {
+		down time.Duration
+		// before is what happens before the head stops, and marks what
+		// is done to the file it wrote.
+		before func(b *bench)
+		marks  func(marks *WorldMarks)
+		// gap is whether the open gap is taken up.
+		gap bool
+	}{
+		"down for no time":     {down: 0, gap: true},
+		"down for a second":    {down: time.Second, gap: true},
+		"down for ten minutes": {down: 10 * time.Minute, gap: true},
+		"the registry had gone away before the head stopped": {
+			down:   10 * time.Minute,
+			before: func(b *bench) { b.store.failEvery(errRegistryDown); b.run(3 * time.Second) },
+		},
+		"the head stopped six seconds after its last refused read": {
+			down: 10 * time.Minute,
+			marks: func(marks *WorldMarks) {
+				marks.At = marks.At.Add(6 * time.Second)
+			},
+		},
+		"the file is stamped with a time still to come": {
+			down: time.Minute,
+			marks: func(marks *WorldMarks) {
+				ahead := 10 * time.Minute
+				marks.At = marks.At.Add(ahead)
+				marks.Refusing = marks.Refusing.Add(ahead)
+
+				for nodeID, refusal := range marks.Refused {
+					refusal.Last = refusal.Last.Add(ahead)
+					marks.Refused[nodeID] = refusal
+				}
+			},
+		},
+		"the last refused read is stamped later than the file": {
+			down: time.Minute,
+			marks: func(marks *WorldMarks) {
+				marks.Refusing = marks.At.Add(time.Second)
+
+				for nodeID, refusal := range marks.Refused {
+					refusal.Last = marks.At.Add(time.Second)
+					marks.Refused[nodeID] = refusal
+				}
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := twenty(t)
+
+			if tc.before != nil {
+				tc.before(b)
+				b.store.failEvery(nil)
+			}
+
+			worlds, marks := b.s.snapshot()
+			counted, last := refusedFor(b, 2), marks.Refused[2].Last
+
+			require.Equal(t, counted, marks.Refused[2].Counted, "what was counted is written down")
+
+			if tc.marks != nil {
+				tc.marks(&marks)
+			}
+
+			next := newBench(t)
+			next.store = b.store
+			next.s.source = b.store
+			next.tick.advance(b.tick.now().Add(tc.down).Sub(next.tick.now()))
+			next.s.load(worlds, marks)
+			next.s.feedConnected(true)
+
+			require.False(t, next.closed(2), "as the head starts")
+			assert.Equal(t, counted, refusedFor(next, 2), "what was counted is carried, and no more")
+
+			// The first read of the node after the restart is refused.
+			calls := next.store.callsFor("2")
+
+			next.run(next.s.pace)
+			require.Equal(t, 1, next.store.callsFor("2")-calls)
+			added := refusedFor(next, 2) - counted
+
+			if tc.gap {
+				require.False(t, last.IsZero())
+				assert.Equal(t, min(b.tick.now().Add(tc.down).Sub(last), worldRefusalGap), added,
+					"the gap since the last refused read is closed, restart included, up to five seconds")
+			} else {
+				assert.Zero(t, added, "no gap was open, so the first refusal after the restart adds nothing")
+			}
+
+			after := closesIn(next, 2)
+			t.Logf("%s: %s counted, %s added by the first refusal, closed %s after the restart",
+				name, counted, added, after)
+
+			left := 30*time.Second - counted - added
+			assert.GreaterOrEqual(t, after, left-time.Second)
+			assert.LessOrEqual(t, after, left+time.Second)
+		})
+	}
+}
+
+// The head's own count is carried as each node sees it: a node named beside
+// one the registry was refusing, which nobody had asked about, has what was
+// counted against it written down and starts the next head with that much of
+// its grace gone.
+func TestWhatWasCountedAgainstANodeNobodyAskedAboutIsWrittenDown(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	b.store.fail("2", errLimited)
+	b.s.changed(2, 2)
+	b.run(5 * time.Second)
+	b.unanswered(3, 2)
+
+	b.run(20 * time.Second)
+
+	_, marks := b.s.snapshot()
+	require.Contains(t, marks.Refused, types.NodeID(3), "a node nobody asked about has its count written down")
+	assert.InDelta(t, 20, marks.Refused[3].Counted.Seconds(), 3)
+	assert.Zero(t, marks.Refused[3].Last, "no read of its own was refused")
+	assert.InDelta(t, 25, marks.Refused[2].Counted.Seconds(), 3)
+	assert.False(t, marks.Refusing.IsZero(), "and the head's last refused read is")
+	assert.LessOrEqual(t, marks.At.Sub(marks.Refusing), worldRefusalGap)
+
+	b.store.fail("3", errLimited)
+
+	next := restarted(t, b, time.Minute)
+	require.False(t, next.closed(3))
+
+	after := closesIn(next, 3)
+	t.Logf("a node nobody had asked about, with 20 s counted, is closed %s after the restart", after)
+	assert.GreaterOrEqual(t, after, 4*time.Second)
+	assert.LessOrEqual(t, after, 11*time.Second)
+}
+
+// What is counted against a node is taken off when the registry gives its
+// World, and off the disk with it. Here a second event arrives while the read
+// is in progress, so the node is still named when the read lands: it is
+// written down as changed, with nothing counted against it, and a head that
+// starts on that file gives it the whole grace.
+func TestAReadTakesWhatWasCountedOffTheDisk(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	b.store.fail("2", errLimited)
+	b.s.changed(2, 2)
+	b.run(20 * time.Second)
+
+	_, marks := b.s.snapshot()
+	require.InDelta(t, 20, marks.Refused[2].Counted.Seconds(), 3)
+	require.False(t, marks.Refused[2].Last.IsZero())
+
+	// The registry gives revision 2 while the stream names revision 3,
+	// and then refuses again.
+	b.store.fail("2", nil)
+	b.store.gate("2")
+	b.store.give(at(b.store.worlds["2"], 2))
+	b.tick.advance(5 * time.Second)
+	b.s.pump()
+	require.Eventually(t, func() bool { return b.store.inFlightNow() == 1 },
+		5*time.Second, time.Millisecond, "the read is in progress")
+
+	b.s.changed(2, 3)
+	b.store.fail("2", errLimited)
+
+	// The budget is spent, so the read the later event is owed waits its
+	// turn and what the head holds meanwhile can be looked at.
+	b.s.mu.Lock()
+	b.s.credit = 0
+	b.s.mu.Unlock()
+
+	b.store.release("2")
+	b.s.reads.Wait()
+	require.Equal(t, int64(2), b.revision(2))
+
+	_, marks = b.s.snapshot()
+	require.Equal(t, map[types.NodeID]int64{2: 3}, marks.Changed, "still named, for the later revision")
+	assert.NotContains(t, marks.Refused, types.NodeID(2), "with nothing counted against it")
+
+	next := restarted(t, b, time.Second)
+
+	after := closesIn(next, 2)
+	t.Logf("read and then refused, the node is closed %s after the restart", after)
+	assert.GreaterOrEqual(t, after, 30*time.Second)
+	assert.LessOrEqual(t, after, 31*time.Second)
+
+	// And in the head that did not stop, the same.
+	after = closesIn(b, 2)
+	assert.GreaterOrEqual(t, after, 30*time.Second)
+	assert.LessOrEqual(t, after, 31*time.Second)
+}
+
+// The file is behind whenever what is counted moves: at a refused read that
+// counts, when another node's answer ends the stretch the head is counting,
+// and when the registry going away ends the node's own.
+func TestTheStoreSaysTheFileIsOutOfDateWhenTheCountMoves(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+	b.s.audit = 10 * time.Second
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	unsaved := func() bool {
+		select {
+		case <-b.s.unsaved:
+			return true
+		default:
+			return false
+		}
+	}
+
+	// until runs the bench a step at a time until one step has read `read`
+	// and not `other`, and answers whether the store said the file was
+	// behind in that step.
+	until := func(read, other string) bool {
+		t.Helper()
+
+		for range 10000 {
+			unsaved()
+
+			readBefore, otherBefore := b.store.callsFor(read), b.store.callsFor(other)
+
+			b.run(b.s.pace / 2)
+
+			if b.store.callsFor(read) > readBefore && b.store.callsFor(other) == otherBefore {
+				return unsaved()
+			}
+		}
+
+		require.Fail(t, "the read never happened", "of node %s", read)
+
+		return false
+	}
+
+	b.store.fail("2", errLimited)
+	b.s.changed(2, 2)
+	b.s.reads.Wait()
+
+	assert.True(t, until("2", "1"), "a refused read that counts")
+
+	_, marks := b.s.snapshot()
+	require.False(t, marks.Refusing.IsZero())
+
+	// The audit reads the gateway's World and finds it the same: nothing
+	// about the gateway is written, but the head's stretch is over.
+	assert.True(t, until("1", "2"), "another node's answer ending the stretch")
+
+	_, marks = b.s.snapshot()
+	assert.True(t, marks.Refusing.IsZero(), "the head's stretch is over")
+	require.False(t, marks.Refused[2].Last.IsZero(), "the node's own is not")
+
+	// And the node's own ends when its read is not answered at all.
+	b.store.fail("2", errRegistryDown)
+
+	assert.True(t, until("2", "1"), "the registry going away for the node")
+
+	_, marks = b.s.snapshot()
+	assert.True(t, marks.Refused[2].Last.IsZero(), "the node's own stretch is over")
+	assert.Positive(t, marks.Refused[2].Counted, "what was counted is kept")
+}
+
+// The node's own count is carried by itself, and so is the gap its own last
+// refused read left open. Here the registry refuses one node and answers
+// another between every two refusals, before the restart and after it, so the
+// head's own count never moves and only the node's own can close it.
+func TestARestartCarriesTheNodesOwnCountAndItsOwnGap(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	revision := int64(1)
+
+	// given has the registry give the gateway's World, changed, and the
+	// stream name it: an answer between two refusals.
+	given := func(b *bench) {
+		revision++
+		b.store.give(at(b.store.worlds["1"], revision))
+		b.s.changed(1, revision)
+		b.s.reads.Wait()
+	}
+
+	own := func(b *bench) time.Duration {
+		b.s.mu.Lock()
+		defer b.s.mu.Unlock()
+
+		return b.s.entries[2].refused
+	}
+
+	b.store.fail("2", errLimited)
+	b.s.changed(2, 2)
+
+	for range 160 {
+		given(b)
+		b.run(b.s.pace)
+	}
+
+	given(b)
+
+	worlds, marks := b.s.snapshot()
+	counted, last := marks.Refused[2].Counted, marks.Refused[2].Last
+
+	require.InDelta(t, 20, counted.Seconds(), 3)
+	require.Equal(t, counted, own(b), "all of it by the node's own count")
+	require.True(t, marks.Refusing.IsZero(), "the head heard an answer last")
+	require.False(t, last.IsZero())
+	require.LessOrEqual(t, marks.At.Sub(last), worldRefusalGap)
+
+	next := newBench(t)
+	next.store = b.store
+	next.s.source = b.store
+	next.tick.advance(b.tick.now().Add(time.Second).Sub(next.tick.now()))
+	next.s.load(worlds, marks)
+	next.s.feedConnected(true)
+
+	require.Equal(t, counted, own(next), "the node's own count is carried")
+
+	started := next.tick.now()
+	calls := next.store.callsFor("2")
+
+	for next.store.callsFor("2") == calls {
+		given(next)
+		next.run(next.s.pace / 2)
+	}
+
+	assert.Equal(t, counted+min(started.Sub(last), worldRefusalGap), own(next),
+		"and its first refused read after the restart closes the gap its last one left open")
+
+	after := time.Duration(0)
+	for ; !next.closed(2) && after < time.Minute; after += next.s.pace {
+		given(next)
+		next.run(next.s.pace)
+	}
+
+	left := 30*time.Second - own(b) - min(started.Sub(last), worldRefusalGap)
+
+	t.Logf("%s counted by the node's own count, closed %s after the restart", counted, after)
+
+	assert.GreaterOrEqual(t, after, left-time.Second)
+	assert.LessOrEqual(t, after, left+time.Second)
+}
+
+// A file can say a node has the whole grace counted against it and not yet
+// say it is closed: the head stopped between counting the last of it and
+// closing the node. That node is closed as the head starts, before anything
+// is read or any map is built. And a count below nothing, which no head
+// writes, is nothing counted: the node has the whole grace, and no more.
+func TestANodeWithTheWholeGraceCountedIsClosedAsTheHeadStarts(t *testing.T) {
+	held := gatewayAndTwo()
+
+	b := newBench(t, held...)
+	b.store.failEvery(errLimited)
+	b.s.load(
+		map[types.NodeID]*registry.World{1: held[0], 2: held[1], 3: held[2]},
+		WorldMarks{
+			Changed: map[types.NodeID]int64{1: 2, 2: 2, 3: 2},
+			Refused: map[types.NodeID]WorldRefusal{
+				1: {Counted: -time.Hour},
+				2: {Counted: 30 * time.Second},
+				3: {Counted: 29 * time.Second},
+			},
+		},
+	)
+
+	assert.True(t, b.closed(2), "thirty seconds counted")
+	assert.False(t, b.closed(3), "twenty-nine")
+	assert.False(t, b.closed(1))
+
+	after := closesIn(b, 1)
+	assert.GreaterOrEqual(t, after, 30*time.Second)
+	assert.LessOrEqual(t, after, 31*time.Second)
+}
+
+// # Calls while the queue is busy
+//
+// Five hundred devices register while the head is part-way through a sweep,
+// with its budget full. As many as the budget holds are recorded with the
+// registry at once: the queue's next read is still there for it, so there is
+// nothing to take turns over. Only when the budget is empty do a call and the
+// queue take turn about.
+func TestRegistrationsDuringASweepAreMadeAtOnceWhileTheBudgetHolds(t *testing.T) {
+	const nodes = 2000
+
+	b := crowd(t, nodes).hold().calls()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	all := make([]types.NodeID, 0, nodes)
+	for id := 1; id <= nodes; id++ {
+		all = append(all, types.NodeID(id)) //nolint:gosec // test node ids are small
+	}
+
+	b.s.sweep(all)
+	b.run(5 * time.Second)
+	require.False(t, b.s.sweepSettled(), "the sweep is under way")
+
+	b.s.mu.Lock()
+	held := int(b.s.credit / b.s.pace)
+	waiting := b.s.waiting
+	b.s.mu.Unlock()
+
+	require.True(t, waiting, "and the queue has a node to read")
+	require.GreaterOrEqual(t, held, types.DefaultRegistryReadBurst-1, "with the budget full")
+
+	start, read := b.tick.now(), b.store.totalCalls()
+
+	for n := range held {
+		require.NoError(t, b.s.admit(t.Context()))
+		require.Zero(t, b.tick.now().Sub(start), "call %d of the %d the budget held", n+1, held)
+	}
+
+	for range 500 - held {
+		require.NoError(t, b.s.admit(t.Context()))
+	}
+
+	took := b.tick.now().Sub(start)
+	reads := b.store.totalCalls() - read
+
+	t.Logf("%d calls at once, the other %d in %s, and %d nodes were read meanwhile", held, 500-held, took, reads)
+
+	rest := float64(500 - held)
+	assert.InDelta(t, (time.Duration(2*rest) * worldReadPace).Seconds(), took.Seconds(), 1, "then a call every other pace")
+	assert.InDelta(t, rest, reads, 4, "and a read every other pace")
+}
+
+// # A registry that stops answering
+//
+// stalling is a registry that can stop answering: a call made while it is
+// stalled waits until the test lets it go, timed out or answered.
+type stalling struct {
+	inner worldSource
+	now   func() time.Time
+
+	mu      sync.Mutex
+	stalled bool
+	waiting []stalledCall
+	arrived int
+}
+
+type stalledCall struct {
+	at  time.Time
+	let chan bool
+}
+
+func (r *stalling) World(ctx context.Context, id string) (*registry.World, error) {
+	r.mu.Lock()
+	r.arrived++
+
+	if !r.stalled {
+		r.mu.Unlock()
+
+		return r.inner.World(ctx, id)
+	}
+
+	call := stalledCall{at: r.now(), let: make(chan bool, 1)}
+	r.waiting = append(r.waiting, call)
+	r.mu.Unlock()
+
+	if answered := <-call.let; !answered {
+		return nil, context.DeadlineExceeded
+	}
+
+	return r.inner.World(ctx, id)
+}
+
+// letGo ends every call that has waited for `after`: answered, or timed out.
+func (r *stalling) letGo(after time.Duration, answered bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now, kept := r.now(), r.waiting[:0]
+
+	for _, call := range r.waiting {
+		if now.Sub(call.at) >= after {
+			call.let <- answered
+		} else {
+			kept = append(kept, call)
+		}
+	}
+
+	r.waiting = kept
+}
+
+// answers has the registry answer again, the calls it was holding included.
+func (r *stalling) answers() {
+	r.mu.Lock()
+	r.stalled = false
+	r.mu.Unlock()
+
+	r.letGo(0, true)
+}
+
+// count is how many calls have reached the registry, and how many of them it
+// is holding.
+func (r *stalling) count() (int, int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.arrived, len(r.waiting)
+}
+
+// stall puts a registry that can stop answering in front of the bench's, and
+// stops it.
+func (b *bench) stall() *stalling {
+	r := &stalling{inner: b.store, now: b.tick.now, stalled: true}
+	b.s.source = r
+
+	return r
+}
+
+// still waits until every read in progress is where it will stay while the
+// clock stands: held by the registry, or waiting for a reader with every
+// reader held. It answers how many are waiting for a reader.
+func (b *bench) still(r *stalling) int {
+	b.t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+
+	for {
+		b.s.mu.Lock()
+		flying, unsent := b.s.flying, b.s.unsent
+		b.s.mu.Unlock()
+
+		_, held := r.count()
+
+		if flying == held+unsent && (unsent == 0 || held == worldReaders) {
+			return unsent
+		}
+
+		require.True(b.t, time.Now().Before(deadline), "reads never came to rest: %d in progress, %d held, %d waiting",
+			flying, held, unsent)
+
+		runtime.Gosched()
+	}
+}
+
+// crawl winds the clock on by d as [bench.run] does, against a registry that
+// may be holding calls: one that has been held for `each` is let go, answered
+// or timed out. `every` is called once for each second of it. It answers the
+// most reads that were ever waiting for a reader, and the most the head could
+// have sent at one moment: what its budget held and what it had paid for and
+// not sent.
+func (b *bench) crawl(r *stalling, d, each time.Duration, answered bool, every func()) (int, int) {
+	b.t.Helper()
+
+	var (
+		step            = b.s.pace / 2
+		piled, sendable int
+	)
+
+	for elapsed := time.Duration(0); elapsed < d; elapsed += step {
+		if every != nil && elapsed%time.Second == 0 {
+			every()
+		}
+
+		b.still(r)
+		b.s.pump()
+
+		piled = max(piled, b.still(r))
+
+		b.s.mu.Lock()
+		sendable = max(sendable, int(b.s.credit/b.s.pace)+b.s.unsent)
+		b.s.mu.Unlock()
+
+		b.tick.advance(step)
+		r.letGo(each, answered)
+	}
+
+	b.still(r)
+
+	return piled, sendable
+}
+
+// Two thousand Worlds are held, the stream is down, and the registry stops
+// answering: every read waits out its three seconds. The eight readers are
+// all the head keeps asking with, so the registry is sent eight reads every
+// three seconds, and no read is started to wait behind them. When the
+// registry answers again nothing has piled up to be sent to it: the head goes
+// on at its pace.
+func TestAHungRegistryIsNotSentAPileOfReadsWhenItAnswers(t *testing.T) {
+	b := crowd(t, 2000).hold()
+	b.run(59 * time.Second)
+
+	r := b.stall()
+
+	piled, sendable := b.crawl(r, 5*time.Minute, registryReadTimeout, false, nil)
+	sent, held := r.count()
+
+	t.Logf("five minutes of a registry that hangs: %d reads sent, %d held by it, %d waiting for a reader at most",
+		sent, held, piled)
+
+	assert.Zero(t, piled, "no read is started to wait behind the readers")
+	assert.Equal(t, worldReaders, held, "the readers are all busy")
+	assert.InDelta(t, 800, sent, 16, "eight reads every three seconds")
+	assert.LessOrEqual(t, sendable, types.DefaultRegistryReadBurst)
+
+	// The instant it answers: the eight it was holding are answered, and
+	// nothing else reaches it.
+	r.answers()
+	b.still(r)
+
+	now, _ := r.count()
+	assert.Zero(t, now-sent, "requests at the instant the registry answers")
+
+	// And from there the queue's pace, whatever the budget holds.
+	b.crawl(r, time.Second, 0, true, nil)
+
+	second, _ := r.count()
+	assert.LessOrEqual(t, second-sent, 9, "requests in the first second after")
+	assert.GreaterOrEqual(t, second-sent, 7)
+}
+
+// The stream names eight nodes a second and the registry takes two seconds to
+// answer a read: it is being asked twice as fast as it answers. Each first
+// read is paid for as it is started, and waits for a reader.
+//
+// What is paid for and not yet sent keeps its place in the budget, so the pile
+// never grows past what the budget holds, and the budget does not fill up
+// again behind it. When the registry speeds up, what reaches it at once is no
+// more than the head's burst.
+func TestASlowRegistryIsNotSentMoreThanTheBurstWhenItSpeedsUp(t *testing.T) {
+	const nodes = 4000
+
+	b := crowd(t, nodes).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	r := b.stall()
+	next := uint64(1)
+
+	piled, sendable := b.crawl(r, 5*time.Minute, 2*time.Second, true, func() {
+		for range 8 {
+			b.store.give(at(b.store.worlds[registry.NodeID(next)], 2))
+			b.s.changed(types.NodeID(next), 2)
+
+			next++
+		}
+	})
+
+	sent, _ := r.count()
+
+	t.Logf("five minutes of a registry asked twice as fast as it answers: %d reads sent, "+
+		"%d waiting for a reader at most, %d the most that could be sent at once", sent, piled, sendable)
+
+	assert.Positive(t, piled, "first reads do wait for a reader")
+	assert.LessOrEqual(t, sendable, types.DefaultRegistryReadBurst, "what could be sent at once is never more than the burst")
+
+	b.s.mu.Lock()
+	unsent, credit := b.s.unsent, int(b.s.credit/b.s.pace)
+	b.s.mu.Unlock()
+
+	r.answers()
+	b.still(r)
+
+	now, _ := r.count()
+	assert.Equal(t, unsent, now-sent, "what was waiting for a reader is sent")
+	assert.LessOrEqual(t, now-sent+credit, types.DefaultRegistryReadBurst)
+
+	b.crawl(r, time.Second, 0, true, nil)
+
+	second, _ := r.count()
+	assert.LessOrEqual(t, second-sent, types.DefaultRegistryReadBurst+types.DefaultRegistryReadRate+1,
+		"and in the first second after, no more than the burst and a second's pace")
+}
+
+// The readers are all busy with first reads, which go on arriving faster than
+// the registry answers them, and a node is waiting in the queue for a retry.
+// First reads stop being started while the queue waits with every reader busy,
+// so the readers come free and the queue has its turn: the node is read within
+// a few seconds. If first reads went on being started, the queue would wait
+// for as long as the budget lasted them.
+func TestFirstReadsDoNotKeepTheQueueFromAReader(t *testing.T) {
+	const nodes = 4000
+
+	b := crowd(t, nodes).hold()
+	b.s.feedConnected(true)
+	b.run(time.Second)
+
+	// Node 1 has been refused once, and is the queue's to read again.
+	b.store.fail("1", errLimited)
+	b.s.changed(1, 2)
+	b.s.reads.Wait()
+	b.store.fail("1", nil)
+	b.store.give(at(b.store.worlds["1"], 2))
+
+	r := b.stall()
+	next := uint64(2)
+	seconds := 0
+	took := time.Duration(-1)
+
+	b.crawl(r, 30*time.Second, time.Second, true, func() {
+		if took < 0 && b.revision(1) == 2 {
+			took = time.Duration(seconds) * time.Second
+		}
+
+		seconds++
+
+		for range 16 {
+			b.store.give(at(b.store.worlds[registry.NodeID(next)], 2))
+			b.s.changed(types.NodeID(next), 2)
+
+			next++
+		}
+	})
+
+	t.Logf("a node waiting in the queue behind first reads that keep every reader busy is read within %s", took)
+
+	require.GreaterOrEqual(t, took, time.Duration(0), "the node in the queue was read")
+	assert.LessOrEqual(t, took, 5*time.Second)
+}
+
+// # A closed node and the registry giving again
+//
+// A node is closed, and has been for long enough that it is asked about only
+// every thirty seconds. Then the registry gives another node's World, and goes
+// on giving one every second.
+//
+// If the closed node's own last read was refused with a 429, or not answered
+// at all, what kept it closed was the registry not giving: it is asked about
+// at once, and its backoff starts again each time. If its own last read was
+// answered with a 5xx, it may be failing for itself alone: it is asked about
+// early once, and after that only as its own backoff says.
+func TestAClosedNodeFailingForItselfKeepsItsBackoffWhenOthersAreGiven(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fails error
+		// asked is how often the closed node is asked about in the
+		// minute the registry gives another node's World every second.
+		atLeast, atMost int
+	}{
+		"its own read is answered 500": {fails: errFault, atLeast: 3, atMost: 4},
+		"its own read is answered 200 with what is not its World": {
+			fails: &registry.BodyError{Size: 9 << 20, Err: errTooLarge}, atLeast: 3, atMost: 4,
+		},
+		"its own read is refused with 429": {fails: errLimited, atLeast: 30, atMost: 61},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench(t, gatewayAndTwo()...).hold()
+			b.s.feedConnected(true)
+			b.speaking(keepalive).run(keepalive)
+
+			b.store.fail("2", tc.fails)
+			b.s.changed(2, 2)
+			b.run(4 * time.Minute)
+			require.True(t, b.closed(2))
+
+			// Wait for its next retry, so the one after is thirty
+			// seconds off.
+			calls := b.store.callsFor("2")
+			for b.store.callsFor("2") == calls {
+				b.run(250 * time.Millisecond)
+			}
+
+			calls = b.store.callsFor("2")
+			b.run(5 * time.Second)
+			require.Equal(t, calls, b.store.callsFor("2"), "it is not asked about again for a while")
+
+			// The registry gives another node's World.
+			revision := b.revision(1)
+			given := func() {
+				revision++
+				b.store.give(at(b.store.worlds["1"], revision))
+				b.s.streamLine()
+				b.s.changed(1, revision)
+			}
+
+			given()
+			b.run(time.Second)
+			assert.Equal(t, 1, b.store.callsFor("2")-calls, "it is asked about at once")
+
+			for range 60 {
+				given()
+				b.run(time.Second)
+			}
+
+			asked := b.store.callsFor("2") - calls
+			t.Logf("%s: asked about %d times in the 61 seconds another node was given every second", name, asked)
+
+			assert.GreaterOrEqual(t, asked, tc.atLeast)
+			assert.LessOrEqual(t, asked, tc.atMost)
+			assert.True(t, b.closed(2))
+
+			// And it opens when its own World is given, whichever it was,
+			// with nothing left of what its last reads said.
+			b.store.fail("2", nil)
+			b.store.give(at(b.store.worlds["2"], 2))
+			b.run(31 * time.Second)
+			require.False(t, b.closed(2))
+
+			b.s.mu.Lock()
+			faulted, hurried := b.s.entries[2].faulted, b.s.entries[2].hurried
+			b.s.mu.Unlock()
+
+			assert.False(t, faulted)
+			assert.False(t, hurried)
+
+			// Closed a second time, it is asked about early once again.
+			b.store.fail("2", tc.fails)
+			b.s.changed(2, 3)
+			b.run(4 * time.Minute)
+			require.True(t, b.closed(2))
+
+			calls = b.store.callsFor("2")
+			for b.store.callsFor("2") == calls {
+				b.run(250 * time.Millisecond)
+			}
+
+			calls = b.store.callsFor("2")
+			b.run(5 * time.Second)
+			require.Equal(t, calls, b.store.callsFor("2"))
+
+			given()
+			b.run(time.Second)
+			assert.Equal(t, 1, b.store.callsFor("2")-calls, "asked about at once, the second time it is closed too")
+		})
+	}
+}
+
+// The registry answers 500 to every read and its stream carries nothing but
+// the heartbeat, and the head is restarted more often than a heartbeat
+// arrives. A fault counts once for each line of the stream, so no run of such
+// a head counts more than one, and one counted fault is no time. The only time
+// it can count is a gap left open across a restart: a fault counted in the last
+// five seconds of one run and the next in the run after, which takes runs of
+// ten seconds or more.
+//
+// So a head restarted more often than every ten seconds never closes the
+// node, and one restarted every ten to fifteen closes it in minutes where a
+// head that stays up takes under two. This is a head that is not staying up,
+// which is the fault to mend.
+func TestAHeadRestartedMoreOftenThanTheHeartbeatClosesLateOrNever(t *testing.T) {
+	for every, closes := range map[time.Duration]bool{
+		4 * time.Second:  false,
+		8 * time.Second:  false,
+		12 * time.Second: true,
+		14 * time.Second: true,
+	} {
+		t.Run(every.String(), func(t *testing.T) {
+			b := newBench(t, gatewayAndTwo()...).hold()
+			b.s.feedConnected(true)
+			b.speaking(keepalive).run(keepalive + time.Second)
+
+			b.store.failEvery(errFault)
+			b.s.changed(2, 2)
+
+			var counted, after time.Duration
+
+			for after < 30*time.Minute && !b.closed(2) {
+				b.run(every)
+				after += every
+
+				_, marks := b.s.snapshot()
+				counted = marks.Refused[2].Counted
+
+				// The stream's heartbeat goes on in its own time.
+				since := b.sinceIt
+
+				b = restarted(t, b, 0)
+				b.speaking(keepalive)
+				b.sinceIt = since
+			}
+
+			if !closes {
+				t.Logf("restarted every %s for half an hour: %s counted toward the grace", every, counted)
+				assert.False(t, b.closed(2))
+				assert.Zero(t, counted)
+
+				return
+			}
+
+			t.Logf("restarted every %s: closed after %s", every, after)
+			assert.True(t, b.closed(2))
+			assert.Greater(t, after, 110*time.Second, "later than a head that stays up")
+		})
+	}
 }

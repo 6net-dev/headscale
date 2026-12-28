@@ -54,19 +54,32 @@ type registryCache struct {
 	// read every World again before serving it, which is all either needs.
 	Changed map[string]int64 `json:"changed,omitempty"`
 
-	// RefusedSince is, for the nodes among Changed that the registry was
-	// refusing to give, the wall time the refusal began. Closed is the
-	// nodes among them the grace had run out for: each was being served
-	// its own addresses and nothing else.
+	// Refused is, for the nodes among Changed that the registry was
+	// refusing to give, how much refusal had been counted against each and
+	// when its own last refused read was; RefusedLast is the last refused
+	// read of any node, if nothing else had been heard since; RefusedAsOf
+	// is when all of that was taken. Closed is the nodes among them the
+	// grace had run out for: each was being served its own addresses and
+	// nothing else.
 	//
 	// A head that starts on this file does not start the grace again: a
 	// node in Closed is served closed until it has been read, and one in
-	// RefusedSince is taken to have been refused since then, so it has
-	// what was left of the grace or none of it. Both are absent when no
-	// node is refused, and from a file an older head wrote; an older head
-	// ignores them, and reads every World before serving it.
-	RefusedSince map[string]time.Time `json:"refused_since,omitempty"`
-	Closed       []string             `json:"closed,omitempty"`
+	// Refused has as much counted against it as it had. The time the head
+	// was down is not counted, except that a head stopped within a few
+	// seconds of a refused read takes up the gap that read left open
+	// ([mapper.WorldMarks]). All four are absent when no node is refused,
+	// and from a file an older head wrote; an older head ignores them, and
+	// reads every World before serving it.
+	Refused     map[string]cachedRefusal `json:"refused,omitempty"`
+	RefusedLast time.Time                `json:"refused_last,omitzero"`
+	RefusedAsOf time.Time                `json:"refused_as_of,omitzero"`
+	Closed      []string                 `json:"closed,omitempty"`
+}
+
+// cachedRefusal is one node's count as the file spells it.
+type cachedRefusal struct {
+	CountedMS int64     `json:"counted_ms"`
+	Last      time.Time `json:"last,omitzero"`
 }
 
 // registryCacheOf is the cache as it stands, ready to be written.
@@ -87,10 +100,24 @@ func registryCacheOf(
 		}
 	}
 
+	// The times mean nothing without when they were taken, so that is
+	// written whenever either is.
+	if !marks.Refusing.IsZero() {
+		out.RefusedLast = marks.Refusing.UTC()
+		out.RefusedAsOf = marks.At.UTC()
+	}
+
 	if len(marks.Refused) > 0 {
-		out.RefusedSince = make(map[string]time.Time, len(marks.Refused))
-		for nodeID, began := range marks.Refused {
-			out.RefusedSince[registry.NodeID(nodeID.Uint64())] = began.UTC()
+		out.Refused = make(map[string]cachedRefusal, len(marks.Refused))
+		out.RefusedAsOf = marks.At.UTC()
+
+		for nodeID, refusal := range marks.Refused {
+			spelled := cachedRefusal{CountedMS: refusal.Counted.Milliseconds()}
+			if !refusal.Last.IsZero() {
+				spelled.Last = refusal.Last.UTC()
+			}
+
+			out.Refused[registry.NodeID(nodeID.Uint64())] = spelled
 		}
 	}
 
@@ -150,11 +177,13 @@ func (c registryCache) changedByNodeID() map[types.NodeID]int64 {
 // again.
 func (c registryCache) marks() mapper.WorldMarks {
 	marks := mapper.WorldMarks{
-		Changed: c.changedByNodeID(),
-		Refused: make(map[types.NodeID]time.Time, len(c.RefusedSince)),
+		Changed:  c.changedByNodeID(),
+		Refused:  make(map[types.NodeID]mapper.WorldRefusal, len(c.Refused)),
+		Refusing: c.RefusedLast,
+		At:       c.RefusedAsOf,
 	}
 
-	for key, began := range c.RefusedSince {
+	for key, refusal := range c.Refused {
 		id, err := strconv.ParseUint(key, 10, 64)
 		if err != nil {
 			log.Warn().Str("head.node.id", key).Msg("registry cache carried an unreadable node id")
@@ -162,7 +191,10 @@ func (c registryCache) marks() mapper.WorldMarks {
 			continue
 		}
 
-		marks.Refused[types.NodeID(id)] = began
+		marks.Refused[types.NodeID(id)] = mapper.WorldRefusal{
+			Counted: time.Duration(refusal.CountedMS) * time.Millisecond,
+			Last:    refusal.Last,
+		}
 	}
 
 	for _, key := range c.Closed {

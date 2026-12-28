@@ -319,7 +319,7 @@ type fakeWorldCache struct {
 	// loadedMarks what it was handed at boot. unsaved is the signal that
 	// what it holds has changed; kept is what it was last told to keep.
 	shut        []types.NodeID
-	refused     map[types.NodeID]time.Time
+	refused     map[types.NodeID]mapper.WorldRefusal
 	loadedMarks mapper.WorldMarks
 	unsaved     chan struct{}
 	kept        []types.NodeID
@@ -440,12 +440,10 @@ type fakeGentility struct {
 	// script answers connection n. A nil entry serves nothing and holds
 	// the connection open until the test's context ends.
 	script []func(w http.ResponseWriter, flush func())
-
-	connected chan struct{}
 }
 
 func newFakeGentility(script ...func(w http.ResponseWriter, flush func())) *fakeGentility {
-	return &fakeGentility{script: script, connected: make(chan struct{}, len(script)+8)}
+	return &fakeGentility{script: script}
 }
 
 func (f *fakeGentility) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -459,8 +457,9 @@ func (f *fakeGentility) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 
-	f.connected <- struct{}{}
-
+	// Nothing here waits on the test: a handler that did would hold the
+	// server's Close, and a test that had already failed would run out its
+	// timeout instead of ending.
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {

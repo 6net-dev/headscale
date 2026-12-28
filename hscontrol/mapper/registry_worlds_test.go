@@ -906,25 +906,53 @@ func TestARegistryThatDiedBehindSomethingThatAnswersClosesNothing(t *testing.T) 
 // The registry is alive, its stream is open and heartbeating, and it answers
 // 500 to every read. That is the registry failing, and the node it will not
 // give is closed. With nothing on the stream but heartbeats one fault is
-// counted for each, so it takes three times as long as a registry that says
-// 429: the node is closed 90 seconds after it was named.
+// counted for each, so it takes about three times as long as a registry that
+// says 429.
+//
+// How long exactly depends on where in the stream's fifteen seconds the naming
+// fell, on whether the stream had said anything the head had not yet counted a
+// fault against, and on how the node's own retries then fall against the
+// heartbeats: between 80 and 110 seconds after the node was named, whichever
+// of those it was.
 func TestARegistryThatKeepsItsStreamAndFailsClosesTheNode(t *testing.T) {
-	b := newBench(t, gatewayAndTwo()...).hold()
-	b.s.feedConnected(true)
-	b.speaking(keepalive).run(time.Second)
+	for name, heard := range map[string]bool{
+		"the stream had spoken before the naming":       true,
+		"the stream had said nothing before the naming": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			soonest, latest := time.Hour, time.Duration(0)
 
-	b.store.failEvery(errFault)
-	b.s.streamLine()
-	b.s.changed(2, 2)
+			// phase is where in the stream's fifteen seconds the naming
+			// falls.
+			for phase := time.Duration(0); phase < keepalive; phase += 250 * time.Millisecond {
+				b := newBench(t, gatewayAndTwo()...).hold()
+				b.s.feedConnected(true)
+				b.speaking(keepalive)
 
-	closedAfter := time.Duration(0)
-	for ; !b.closed(2) && closedAfter < 5*time.Minute; closedAfter += time.Second {
-		b.run(time.Second)
+				if heard {
+					b.run(keepalive)
+				}
+
+				b.run(phase)
+
+				b.store.failEvery(errFault)
+				b.s.changed(2, 2)
+
+				closedAfter := time.Duration(0)
+				for ; !b.closed(2) && closedAfter < 5*time.Minute; closedAfter += time.Second {
+					b.run(time.Second)
+				}
+
+				soonest, latest = min(soonest, closedAfter), max(latest, closedAfter)
+
+				assert.GreaterOrEqual(t, closedAfter, 80*time.Second, "named %s into the stream's fifteen seconds", phase)
+				assert.LessOrEqual(t, closedAfter, 110*time.Second, "named %s into the stream's fifteen seconds", phase)
+			}
+
+			t.Logf("a node the registry answers 500 about, with only heartbeats on the stream, "+
+				"is closed between %s and %s after it was named", soonest, latest)
+		})
 	}
-
-	t.Logf("a node the registry answers 500 about, with only heartbeats on the stream, is closed after %s", closedAfter)
-	assert.GreaterOrEqual(t, closedAfter, 85*time.Second)
-	assert.LessOrEqual(t, closedAfter, 95*time.Second)
 }
 
 // A stream that has only connected has said nothing yet. A fault counts once

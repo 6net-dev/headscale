@@ -160,6 +160,14 @@ func (f *fakeWorlds) budgetFor(headNodeID string) time.Duration {
 	return f.budgets[headNodeID]
 }
 
+// inFlightNow is how many calls this store has running.
+func (f *fakeWorlds) inFlightNow() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.inFlight
+}
+
 // peakInFlight is the most calls this store ever had running at once.
 func (f *fakeWorlds) peakInFlight() int {
 	f.mu.Lock()

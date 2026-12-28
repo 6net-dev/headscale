@@ -737,14 +737,20 @@ func (h *Headscale) Serve() error {
 		runner := newRegistryRunner(
 			registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer),
 			h.mapBatcher,
-			h.Change,
 			h.cfg.RegistryCachePath,
 		)
 		runner.remove = h.deleteRegistryNode
-		refreshClient := registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer)
-		runner.refreshNodes = func(ctx context.Context) error {
-			return h.refreshRegistryNodes(ctx, refreshClient)
-		}
+		runner.nodes = h.registeredNodes
+
+		// A World read answered "removed" is the registry saying what
+		// the feed's removed event says, by another road.
+		h.mapBatcher.OnWorldRemoved(func(id types.NodeID) {
+			err := h.deleteRegistryNode(id)
+			if err != nil {
+				log.Warn().Err(err).Uint64("node.id", id.Uint64()).
+					Msg("could not delete a node the registry says is removed; the feed or a sweep will try again")
+			}
+		})
 
 		// Synchronously, before the goroutine and before the listeners
 		// below: the disk cache is what a head booting into an

@@ -124,11 +124,15 @@ type Config struct {
 	// an unreachable Gentility serve the netmaps it last rendered.
 	RegistryCachePath string
 
-	// RegistryRefreshTimeout caps the reconnect sweep that reads every
-	// cached World again. It bounds the change stream's Connected
-	// callback, past which no event is served, so it is the longest a
-	// reconnect may leave the head silent.
-	RegistryRefreshTimeout time.Duration
+	// RegistryRefusedWorldGrace is how long a node whose World has changed
+	// keeps its last one while the registry is there and refusing to give
+	// the new one. Past it the node is closed — no peers, no filters —
+	// until the read lands. Zero never closes a node.
+	RegistryRefusedWorldGrace time.Duration
+
+	// RegistryAuditInterval is how often every held World is read again
+	// to find a change the stream never named. Zero turns the audit off.
+	RegistryAuditInterval time.Duration
 
 	IPAllocation        IPAllocationStrategy
 	NoisePrivateKeyPath string
@@ -1170,24 +1174,33 @@ func resolveRegistryBearer() (string, error) {
 // it is survivable but never free.
 const defaultRegistryCachePath = "/var/lib/headscale/registry-cache.json"
 
-// DefaultRegistryRefreshTimeout caps the whole reconnect sweep.
+// DefaultRegistryRefusedWorldGrace is how long a changed World may go unread,
+// with the registry there and refusing it, before the node is closed.
 //
-// The sweep runs inside the change stream's Connected callback and no event
-// is served past it, so this is the longest a reconnect may leave the head
-// deaf. Thirty seconds is comfortably more than a healthy Gentility needs for
-// an installation of any size, and far less than the reconnect backoff's own
-// ceiling — so a head meeting a Gentility that answers but crawls reconnects
-// on schedule instead of stalling on the sweep, and reads what the sweep
-// missed on demand.
-const DefaultRegistryRefreshTimeout = 30 * time.Second
+// Thirty seconds is longer than any refusal a healthy registry gives: its
+// limiter refills in a minute at most and the head's retries are paced under
+// it, so a read refused once lands on a retry seconds later. It is short
+// enough that a withdrawal the registry will not hand over does not go on
+// carrying for longer than a person would wait before asking why.
+//
+// It is NOT how long a registry may be away. Time the registry cannot be told
+// to be there does not count towards it at all.
+const DefaultRegistryRefusedWorldGrace = 30 * time.Second
+
+// DefaultRegistryAuditInterval is how often every held World is read again.
+// The change stream is what keeps the head current; the audit is what finds
+// out that it did not, and an hour of one read per node is a load nobody can
+// see.
+const DefaultRegistryAuditInterval = time.Hour
 
 // registrySettings is the registry channel's configuration, resolved
 // together because the first two are not usable alone.
 type registrySettings struct {
-	URL            string
-	Bearer         string
-	CachePath      string
-	RefreshTimeout time.Duration
+	URL               string
+	Bearer            string
+	CachePath         string
+	RefusedWorldGrace time.Duration
+	AuditInterval     time.Duration
 }
 
 // resolveRegistry is the registry channel's settings together, because the
@@ -1233,16 +1246,25 @@ func resolveRegistry(baseDomain string) (registrySettings, error) {
 		cachePath = defaultRegistryCachePath
 	}
 
-	refresh := viper.GetDuration("registry.refresh_timeout")
-	if refresh <= 0 {
-		refresh = DefaultRegistryRefreshTimeout
+	// Unset and zero are different answers for both of these: zero is an
+	// operator turning the thing off, so the default is taken only when
+	// the key is absent.
+	grace := DefaultRegistryRefusedWorldGrace
+	if viper.IsSet("registry.refused_world_grace") {
+		grace = max(viper.GetDuration("registry.refused_world_grace"), 0)
+	}
+
+	audit := DefaultRegistryAuditInterval
+	if viper.IsSet("registry.audit_interval") {
+		audit = max(viper.GetDuration("registry.audit_interval"), 0)
 	}
 
 	return registrySettings{
-		URL:            url,
-		Bearer:         bearer,
-		CachePath:      cachePath,
-		RefreshTimeout: refresh,
+		URL:               url,
+		Bearer:            bearer,
+		CachePath:         cachePath,
+		RefusedWorldGrace: grace,
+		AuditInterval:     audit,
 	}, nil
 }
 
@@ -1369,13 +1391,14 @@ func LoadServerConfig() (*Config, error) {
 		TrustedProxies:     trusted,
 		DisableUpdateCheck: false,
 
-		PrefixV4:               prefix4,
-		PrefixV6:               prefix6,
-		RegistryURL:            registry.URL,
-		RegistryBearer:         registry.Bearer,
-		RegistryCachePath:      registry.CachePath,
-		RegistryRefreshTimeout: registry.RefreshTimeout,
-		IPAllocation:           alloc,
+		PrefixV4:                  prefix4,
+		PrefixV6:                  prefix6,
+		RegistryURL:               registry.URL,
+		RegistryBearer:            registry.Bearer,
+		RegistryCachePath:         registry.CachePath,
+		RegistryRefusedWorldGrace: registry.RefusedWorldGrace,
+		RegistryAuditInterval:     registry.AuditInterval,
+		IPAllocation:              alloc,
 
 		NoisePrivateKeyPath: util.AbsolutePathFromConfigPath(
 			viper.GetString("noise.private_key_path"),

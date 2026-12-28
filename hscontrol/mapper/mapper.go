@@ -51,36 +51,11 @@ type mapper struct {
 	cfg     *types.Config
 	batcher *Batcher
 
-	// regClient, when non-nil, makes Gentility authoritative for
-	// topology and addressing via [mapper.rewriteFromRegistry].
-	//
-	// It is an interface rather than the client itself because the
-	// rewrite uses exactly one call, and the rules it applies to a World
-	// are worth testing without a server to serve one.
-	regClient worldSource
-
-	// worldCache holds the last world seen per node so registry
-	// outages degrade to stale-but-sealed netmaps (fail-closed), and so
-	// that a map build does not re-fetch every peer's document. Entries
-	// carry the time they were read and are believed for worldTTL.
-	worldCache   map[types.NodeID]cachedWorld
-	worldCacheMu sync.Mutex
-
-	// worldTTL is how long a cached World is believed without asking
-	// again; now is the clock that judges it, injectable because a
-	// minute-long TTL is otherwise only testable by waiting a minute.
-	worldTTL time.Duration
-	now      func() time.Time
-
-	// worldRefreshTimeout caps the whole reconnect sweep. See
-	// [mapper.refreshWorlds]: it is the longest a reconnect may leave the
-	// change stream unserved.
-	worldRefreshTimeout time.Duration
-
-	// worldGen is the ready gate: the connection to Gentility a cached
-	// World was last read for. An entry from an earlier generation is
-	// never served as it stands. See [mapper.beginWorldRefresh].
-	worldGen uint64
+	// worlds, when non-nil, makes Gentility authoritative for topology
+	// and addressing via [mapper.rewriteFromRegistry]: it is the head's
+	// copy of every node's World and the one reader that keeps it current.
+	// Nil is a head with no registry.
+	worlds *worldStore
 
 	// baseDomainOnce keeps [mapper.reportBaseDomain] to one Error for the
 	// life of the process: a config that disagrees with the registry
@@ -91,8 +66,10 @@ type mapper struct {
 	created time.Time
 }
 
-// worldSource is Gentility as the rewrite uses it: one World, by head node
-// id. [registry.Client] is the implementation.
+// worldSource is Gentility as the head reads it: one World, by head node id.
+// [registry.Client] is the implementation. It is an interface because the
+// store uses exactly one call, and the rules it follows are worth testing
+// without a server to serve one.
 type worldSource interface {
 	World(ctx context.Context, headNodeID string) (*registry.World, error)
 }
@@ -116,17 +93,9 @@ func newMapper(
 	}
 
 	if cfg.RegistryURL != "" {
-		m.regClient = registry.New(cfg.RegistryURL, cfg.RegistryBearer)
-		m.worldCache = make(map[types.NodeID]cachedWorld)
-		m.worldTTL = defaultWorldTTL
-		m.worldRefreshTimeout = cfg.RegistryRefreshTimeout
-		m.now = time.Now
-
-		// One, not zero: a World loaded off the disk is stamped with
-		// the generation BEFORE the first, so a head that has not yet
-		// spoken to Gentility on this run re-reads everything it
-		// restored before serving any of it.
-		m.worldGen = 1
+		m.worlds = newWorldStore(registry.New(cfg.RegistryURL, cfg.RegistryBearer))
+		m.worlds.grace = cfg.RegistryRefusedWorldGrace
+		m.worlds.audit = cfg.RegistryAuditInterval
 	}
 
 	return m

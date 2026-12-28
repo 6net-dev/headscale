@@ -145,14 +145,70 @@ func TestRegistryCacheReportsUnreadableContents(t *testing.T) {
 // keyed by the decimal id the channel names a node by, so the conversion has
 // to survive the trip in both directions.
 func TestRegistryCacheKeysAreHeadNodeIDs(t *testing.T) {
-	cache := registryCacheOf(map[types.NodeID]*registry.World{types.NodeID(3): cachedWorld("3")}, nil)
+	cache := registryCacheOf(
+		map[types.NodeID]*registry.World{types.NodeID(3): cachedWorld("3")},
+		map[types.NodeID]int64{types.NodeID(3): 8},
+		nil,
+	)
 
 	blob, err := json.Marshal(cache)
 	require.NoError(t, err)
 	assert.Contains(t, string(blob), `"3":`)
+	assert.Contains(t, string(blob), `"changed":{"3":8}`)
 
 	assert.Equal(t, map[types.NodeID]*registry.World{types.NodeID(3): cachedWorld("3")},
 		cache.worldsByNodeID())
+	assert.Equal(t, map[types.NodeID]int64{types.NodeID(3): 8}, cache.changedByNodeID())
+}
+
+// The file is read by the head that wrote it and by the one before it. A file
+// from before this field has no `changed`, and loads as nothing named; a file
+// with it loads in a head that does not know the field, which ignores it and
+// keeps the cursor and every World. Both read every World again before serving
+// it, so neither needs more.
+func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.json")
+
+	// What the head before this one wrote: an event forgot the node's World.
+	before := `{"cursor":41,"sweep_owed":false,"worlds":{"3":{"renderer_version":1,"revision":7,"head_node_id":"3"}}}`
+	require.NoError(t, os.WriteFile(path, []byte(before), 0o600))
+
+	loaded, err := loadRegistryCache(path)
+	require.NoError(t, err)
+	require.NotNil(t, loaded.Cursor)
+	assert.Equal(t, int64(41), *loaded.Cursor)
+	assert.Len(t, loaded.worldsByNodeID(), 1)
+	assert.Empty(t, loaded.changedByNodeID())
+
+	// What this head writes, read as the head before it reads a cache: the
+	// same three fields, and nothing else.
+	cursor := int64(42)
+	require.NoError(t, saveRegistryCache(path, registryCacheOf(
+		map[types.NodeID]*registry.World{3: cachedWorld("3"), 4: cachedWorld("4")},
+		map[types.NodeID]int64{4: 9},
+		&cursor,
+	)))
+
+	blob, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	var older struct {
+		Cursor    *int64                     `json:"cursor"`
+		SweepOwed bool                       `json:"sweep_owed"`
+		Worlds    map[string]*registry.World `json:"worlds"`
+	}
+	require.NoError(t, json.Unmarshal(blob, &older))
+	require.NotNil(t, older.Cursor)
+	assert.Equal(t, int64(42), *older.Cursor)
+	assert.Equal(t, map[string]*registry.World{"3": cachedWorld("3"), "4": cachedWorld("4")}, older.Worlds,
+		"the changed node's last World is still in the file for it")
+
+	// A file with nothing named does not carry the field at all.
+	require.NoError(t, saveRegistryCache(path, registryCacheOf(nil, nil, &cursor)))
+
+	blob, err = os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(blob), "changed")
 }
 
 // An id the file carries that is not a head node id is dropped rather than

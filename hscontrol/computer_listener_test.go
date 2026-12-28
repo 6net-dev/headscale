@@ -300,7 +300,7 @@ func TestComputerListenerRefusesEveryRouteToANodeThatIsNotAComputers(t *testing.
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fake.set(tt.set)
-			app.mapBatcher.InvalidateWorld(e.id)
+			app.mapBatcher.ForgetWorld(e.id)
 
 			for _, route := range everyRoute(t, app, e.id) {
 				t.Run(route.method+route.path, func(t *testing.T) {
@@ -408,10 +408,11 @@ func TestComputerListenerRefusesAMachineWithAnyOtherNode(t *testing.T) {
 	requireUntouched(t, app, e)
 }
 
-// A cached World admits a computer's session only until it is read again. A
-// registry that cannot be read leaves it as last seen; one that answers removed
-// does not, and the node itself is left for the event or the sweep to delete.
-func TestComputerListenerRefusesARemovedComputerOnceItsWorldAges(t *testing.T) {
+// A held World admits a computer's session until the registry says otherwise.
+// A registry that cannot be read leaves it as last seen; one that answers
+// removed does not, and here — where nothing is wired to delete on that answer
+// — the node itself is left for the event or the sweep.
+func TestComputerListenerRefusesARemovedComputerOnceItsWorldIsRead(t *testing.T) {
 	app, fake := registryApp(t)
 	e := enrol(t, app, "computer")
 	id := registry.NodeID(e.id.Uint64())
@@ -421,8 +422,7 @@ func TestComputerListenerRefusesARemovedComputerOnceItsWorldAges(t *testing.T) {
 		return serveNoise(t, app, e.machine, true, http.MethodPost, "/machine/no-such-route", nil)
 	}
 
-	// A World off the disk is read again before it is served, as one past
-	// its TTL is.
+	// A World off the disk is read again before it is served.
 	age := func() { app.mapBatcher.LoadWorlds(app.mapBatcher.SnapshotWorlds()) }
 
 	fake.set(func(g *gentility) { g.computers[id] = true })
@@ -432,18 +432,24 @@ func TestComputerListenerRefusesARemovedComputerOnceItsWorldAges(t *testing.T) {
 	age()
 	assert.Equal(t, http.StatusNotFound, ask().Code, "an outage keeps the last World")
 
+	// The registry is back and says the node is removed. The read that
+	// failed is tried again by the head's own reader, and is answered.
 	fake.set(func(g *gentility) {
 		g.down = false
 		g.removed[id] = true
 	})
-	assert.Equal(t, http.StatusNotFound, ask().Code, "a fresh World is not asked for again")
 
-	age()
-	requireRefused(t, ask())
+	require.Eventually(t, func() bool { return ask().Code == http.StatusForbidden },
+		10*time.Second, 20*time.Millisecond)
 	requireUntouched(t, app, e)
 
-	require.NoError(t, app.refreshRegistryNodes(t.Context(), registry.New(app.cfg.RegistryURL, "test-bearer")))
-	assert.Empty(t, app.state.GetNodesByMachineKeyAllUsers(e.machine), "the sweep deletes it")
+	// Wired as app.go wires it, the same answer heard by a sweep deletes it.
+	app.mapBatcher.OnWorldRemoved(func(nodeID types.NodeID) { _ = app.deleteRegistryNode(nodeID) })
+	app.mapBatcher.SweepWorlds(app.registeredNodes())
+
+	require.Eventually(t, func() bool {
+		return len(app.state.GetNodesByMachineKeyAllUsers(e.machine)) == 0
+	}, 10*time.Second, 20*time.Millisecond, "the sweep deletes it")
 }
 
 func TestComputerListenerWithNoNode(t *testing.T) {

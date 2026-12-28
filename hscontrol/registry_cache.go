@@ -40,13 +40,35 @@ type registryCache struct {
 	// are strings and inventing a second spelling for the same id would be
 	// a second thing to keep in step.
 	Worlds map[string]*registry.World `json:"worlds"`
+
+	// Changed is every node the change stream had named and the head had
+	// not yet read, with the revision the stream named (zero where it
+	// named none). The node's last World is still in Worlds. It is written
+	// down so that a restart does not turn "known to be stale" back into
+	// "last seen": the grace a refused read is given applies to a node the
+	// head knows has changed, and only to one.
+	//
+	// Absent from a file an older head wrote, and ignored by one: both
+	// read every World again before serving it, which is all either needs.
+	Changed map[string]int64 `json:"changed,omitempty"`
 }
 
 // registryCacheOf is the cache as it stands, ready to be written.
-func registryCacheOf(worlds map[types.NodeID]*registry.World, cursor *int64) registryCache {
+func registryCacheOf(
+	worlds map[types.NodeID]*registry.World,
+	changed map[types.NodeID]int64,
+	cursor *int64,
+) registryCache {
 	out := registryCache{Cursor: cursor, Worlds: make(map[string]*registry.World, len(worlds))}
 	for nodeID, world := range worlds {
 		out.Worlds[registry.NodeID(nodeID.Uint64())] = world
+	}
+
+	if len(changed) > 0 {
+		out.Changed = make(map[string]int64, len(changed))
+		for nodeID, revision := range changed {
+			out.Changed[registry.NodeID(nodeID.Uint64())] = revision
+		}
 	}
 
 	return out
@@ -73,6 +95,26 @@ func (c registryCache) worldsByNodeID() map[types.NodeID]*registry.World {
 	}
 
 	return worlds
+}
+
+// changedByNodeID is the nodes the last run knew to be changed and unread. An
+// unreadable key is dropped as it is in [registryCache.worldsByNodeID]: the
+// node is then merely unverified, and is read before it is served.
+func (c registryCache) changedByNodeID() map[types.NodeID]int64 {
+	changed := make(map[types.NodeID]int64, len(c.Changed))
+
+	for key, revision := range c.Changed {
+		id, err := strconv.ParseUint(key, 10, 64)
+		if err != nil {
+			log.Warn().Str("head.node.id", key).Msg("registry cache carried an unreadable node id")
+
+			continue
+		}
+
+		changed[types.NodeID(id)] = revision
+	}
+
+	return changed
 }
 
 // loadRegistryCache reads the cache from disk. An absent file is an empty

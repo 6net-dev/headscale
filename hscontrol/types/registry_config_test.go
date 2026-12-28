@@ -227,48 +227,75 @@ func TestResolveRegistryCachePath(t *testing.T) {
 	})
 }
 
-// The reconnect sweep runs inside the change stream's Connected callback and
-// no event is served past it, so its cap is the longest a reconnect may leave
-// the head deaf. It has a default because a deployment that never thought
-// about it should not get an unbounded one.
-func TestResolveRegistryRefreshTimeout(t *testing.T) {
+// The grace and the audit each have a default, and for each zero is an
+// operator's answer rather than an absent one: zero grace never closes a node,
+// zero audit never audits.
+func TestResolveRegistryGraceAndAudit(t *testing.T) {
 	const (
 		bearer     = "bearer-from-config-marker" //nolint:gosec // test marker, not a real credential
 		url        = "https://gentility.example"
 		baseDomain = "overlay.example"
 	)
 
-	t.Run("unset falls back to the default", func(t *testing.T) {
+	t.Run("unset falls back to the defaults", func(t *testing.T) {
 		withViper(t, map[string]any{"registry.url": url, "registry.bearer": bearer})
 
 		got, err := resolveRegistry(baseDomain)
 		require.NoError(t, err)
-		assert.Equal(t, DefaultRegistryRefreshTimeout, got.RefreshTimeout)
+		assert.Equal(t, 30*time.Second, got.RefusedWorldGrace)
+		assert.Equal(t, time.Hour, got.AuditInterval)
 	})
 
 	t.Run("set is honoured", func(t *testing.T) {
+		withViper(t, map[string]any{
+			"registry.url":                 url,
+			"registry.bearer":              bearer,
+			"registry.refused_world_grace": "90s",
+			"registry.audit_interval":      "10m",
+		})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Equal(t, 90*time.Second, got.RefusedWorldGrace)
+		assert.Equal(t, 10*time.Minute, got.AuditInterval)
+	})
+
+	t.Run("zero is zero, and turns each off", func(t *testing.T) {
+		withViper(t, map[string]any{
+			"registry.url":                 url,
+			"registry.bearer":              bearer,
+			"registry.refused_world_grace": "0s",
+			"registry.audit_interval":      "0s",
+		})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Zero(t, got.RefusedWorldGrace)
+		assert.Zero(t, got.AuditInterval)
+	})
+
+	t.Run("a negative one is zero", func(t *testing.T) {
+		withViper(t, map[string]any{
+			"registry.url":                 url,
+			"registry.bearer":              bearer,
+			"registry.refused_world_grace": "-5s",
+		})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Zero(t, got.RefusedWorldGrace)
+	})
+
+	// A config written for the head before this one still loads: the key
+	// it sets is simply no longer read.
+	t.Run("the retired refresh_timeout is ignored", func(t *testing.T) {
 		withViper(t, map[string]any{
 			"registry.url":             url,
 			"registry.bearer":          bearer,
 			"registry.refresh_timeout": "90s",
 		})
 
-		got, err := resolveRegistry(baseDomain)
+		_, err := resolveRegistry(baseDomain)
 		require.NoError(t, err)
-		assert.Equal(t, 90*time.Second, got.RefreshTimeout)
-	})
-
-	// Zero would be a sweep that is over before it starts, which is a
-	// head that reconnects and refreshes nothing, forever.
-	t.Run("zero is the default rather than no sweep at all", func(t *testing.T) {
-		withViper(t, map[string]any{
-			"registry.url":             url,
-			"registry.bearer":          bearer,
-			"registry.refresh_timeout": "0s",
-		})
-
-		got, err := resolveRegistry(baseDomain)
-		require.NoError(t, err)
-		assert.Equal(t, DefaultRegistryRefreshTimeout, got.RefreshTimeout)
 	})
 }

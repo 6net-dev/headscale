@@ -3,7 +3,6 @@ package mapper
 import (
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -50,32 +49,29 @@ func TestIsComputer(t *testing.T) {
 	}
 }
 
-func TestIsComputerReadsTheCachedWorld(t *testing.T) {
+func TestIsComputerReadsTheHeldWorld(t *testing.T) {
 	computer := world("1", "acme", "n1", []string{selfAddr})
 	computer.Computer = true
 
-	store := newFakeWorlds(map[string]*registry.World{"1": computer})
-	tick := &clock{at: time.Now()}
-	m := newTestMapper(store)
-	m.now = tick.now
-	b := &Batcher{mapper: m}
+	b := newBench(t, computer)
+	batcher := &Batcher{mapper: b.m}
 
-	assert.True(t, b.IsComputer(1))
-	assert.True(t, b.IsComputer(1))
-	assert.Equal(t, 1, store.callsFor("1"), "a fresh World is not asked for again")
+	assert.True(t, batcher.IsComputer(1))
+	assert.True(t, batcher.IsComputer(1))
+	assert.Equal(t, 1, b.store.callsFor("1"), "a held World is not asked for again")
 
-	// Past its TTL and the registry down: as last seen, like a netmap.
-	store.errs["1"] = errRegistryDown
+	// The registry down: as last seen, like a netmap.
+	b.store.failEvery(errRegistryDown)
+	b.run(2 * defaultWorldTTL)
+	assert.True(t, batcher.IsComputer(1))
 
-	tick.advance(2 * defaultWorldTTL)
-	assert.True(t, b.IsComputer(1))
+	// The registry says it is no computer's any more, and names the node.
+	b.store.failEvery(nil)
+	b.store.give(at(computer, 2, func(w *registry.World) { w.Computer = false }))
+	b.s.changed(1, 2)
+	b.s.reads.Wait()
 
-	// The registry answers that it is no computer's any more.
-	delete(store.errs, "1")
-	store.worlds["1"] = world("1", "acme", "n1", []string{selfAddr})
-
-	tick.advance(2 * defaultWorldTTL)
-	assert.False(t, b.IsComputer(1))
+	assert.False(t, batcher.IsComputer(1))
 }
 
 func TestIsComputerWithoutARegistry(t *testing.T) {

@@ -32,9 +32,8 @@ const (
 	// otherwise have every head writing its state volume per event.
 	//
 	// What a throttled write costs on a crash is a replay of at most a
-	// second of the stream, and a replay is free: applying an event twice
-	// invalidates a cache entry that is already invalid and sends a node an
-	// update it already had.
+	// second of the stream, and a replay is free: an event whose revision
+	// the head already holds is read by nobody and wakes nobody.
 	registrySaveInterval = time.Second
 
 	// registryReportInterval throttles the REPORT of a cache that will not
@@ -44,24 +43,30 @@ const (
 	registryReportInterval = time.Minute
 )
 
-// worldCache is the head's cached Worlds as the change-stream runner drives
+// worldCache is the head's held Worlds as the change-stream runner drives
 // them. [mapper.Batcher] is the implementation; it is an interface here
-// because the runner's whole job is the ORDER it does these in — refresh
-// before serve — and that is worth asserting without a control plane behind
-// it.
+// because the runner's whole job is the ORDER it does these in, and that is
+// worth asserting without a control plane behind it.
 type worldCache interface {
-	// RefreshWorlds opens a refresh generation and reads every cached
-	// World again, so nothing cached over a connection that has since
-	// dropped can be served.
-	RefreshWorlds(ctx context.Context)
+	// WorldChanged is what an event on the stream means: this node's
+	// World is at this revision now. The cache reads it and wakes the
+	// node; the runner does neither.
+	WorldChanged(nodeID types.NodeID, revision int64)
 
-	// InvalidateWorld forgets one node's World, which is what an event on
-	// the stream means.
-	InvalidateWorld(nodeID types.NodeID)
+	// SweepWorlds marks every held World, and every node named, as owing
+	// a read, and returns at once. SweepSettled says whether the registry
+	// has since answered about all of them.
+	SweepWorlds(nodes []types.NodeID)
+	SweepSettled() bool
 
-	// SnapshotWorlds and LoadWorlds are the two halves of the disk cache.
-	SnapshotWorlds() map[types.NodeID]*registry.World
-	LoadWorlds(worlds map[types.NodeID]*registry.World)
+	// FeedConnected is told when the stream connects and when it ends.
+	FeedConnected(connected bool)
+
+	// SnapshotWorlds and LoadWorlds are the two halves of the disk cache:
+	// the Worlds held, and the revision wanted for every node named and
+	// not yet read.
+	SnapshotWorlds() (map[types.NodeID]*registry.World, map[types.NodeID]int64)
+	LoadWorlds(worlds map[types.NodeID]*registry.World, changed map[types.NodeID]int64)
 }
 
 // changeStream is Gentility as the runner uses it: one long-lived
@@ -78,20 +83,24 @@ type changeStream interface {
 //
 // An event names a node and a revision, and nothing else: the World itself is
 // fetched back by head node id, because a payload here would be a second,
-// unordered copy of a stream whose only value is that it is ordered. So
-// applying one is two moves — forget that node's cached World, and wake that
-// node — and it is idempotent, which is what makes a replayed cursor free.
+// unordered copy of a stream whose only value is that it is ordered. Applying
+// one is a single move — tell the cache the node is at that revision — and it
+// is idempotent, which is what makes a replayed cursor free: a revision the
+// cache already holds is read by nobody and wakes nobody.
 //
-// The wake is [change.FullSelf], targeted at the one node the event names. The
-// v0 listener sent [change.FullUpdate] on any change, which woke every device
-// on the head for a document that had moved for one of them. Targeted updates
-// are a design §8 prerequisite.
+// The read and the wake are the cache's. It reads the one node the event
+// names, keeps serving the node's last World until the read lands, and wakes
+// that node then. The runner used to forget the World and wake the node at
+// once, which made every map built before the read landed a read of its own.
 //
 // # What a reconnect means
 //
 // A valid cursor resumes the feed without a sweep. A cold start, horizon gap,
-// or unusable event records a sweep obligation. Reconnect attempts that sweep,
-// keeping unresolved nodes and the obligation without blocking event delivery.
+// or unusable event records a sweep obligation, which the next connect hands
+// to the cache: every node is marked as owing a read, and the cache reads them
+// under its own pace. Nothing here waits for it, so an event is never held up
+// behind a sweep, and the obligation stays recorded until the registry has
+// answered about every node.
 //
 // # What being cut off means
 //
@@ -101,12 +110,15 @@ type changeStream interface {
 // design §4 makes and measures rather than a gap. It survives a restart
 // because the cache is on disk.
 type registryRunner struct {
-	stream       changeStream
-	worlds       worldCache
-	change       func(...change.Change)
-	path         string
-	remove       func(types.NodeID) error
-	refreshNodes func(context.Context) error
+	stream changeStream
+	worlds worldCache
+	path   string
+	remove func(types.NodeID) error
+
+	// nodes is every node registered on this head, which a sweep has to
+	// cover as well as every World held: a removal may have been missed for
+	// a node the head holds no World for.
+	nodes func() []types.NodeID
 
 	// backoff and backoffMax bound the reconnect wait; saveEvery throttles
 	// the cache file. Fields rather than constants so a test can wind them
@@ -121,6 +133,10 @@ type registryRunner struct {
 	// goroutine that called Changes — so none of them is locked.
 	cursor    *int64
 	sweepOwed bool
+
+	// sweeping says the owed sweep has been handed to the cache and is not
+	// yet known to have settled.
+	sweeping bool
 
 	// dirty is a cursor the throttle has not written yet; savedAt is when
 	// the file was last written.
@@ -141,13 +157,11 @@ type registryRunner struct {
 func newRegistryRunner(
 	stream changeStream,
 	worlds worldCache,
-	changeFn func(...change.Change),
 	path string,
 ) *registryRunner {
 	return &registryRunner{
 		stream:      stream,
 		worlds:      worlds,
-		change:      changeFn,
 		path:        path,
 		backoff:     registryReconnectDelay,
 		backoffMax:  registryReconnectMax,
@@ -169,18 +183,8 @@ func (r *registryRunner) run(ctx context.Context) {
 			Connected: func() error {
 				connected = true
 
-				if r.cursor == nil {
-					r.sweepOwed = true
-				}
-
-				if r.sweepOwed {
-					refreshErr := r.refresh(ctx)
-					if refreshErr != nil {
-						log.Warn().Err(refreshErr).Msg("registry sweep incomplete; retry owed on reconnect")
-					} else {
-						r.sweepOwed = false
-					}
-				}
+				r.worlds.FeedConnected(true)
+				r.sweep()
 
 				// Persist recovery state even when no event moves the cursor.
 				r.dirty = true
@@ -190,6 +194,8 @@ func (r *registryRunner) run(ctx context.Context) {
 			},
 			Changed: r.apply,
 		})
+
+		r.worlds.FeedConnected(false)
 
 		// Whatever ended the stream, the cursor the throttle was
 		// holding is written now: the next thing to happen may be a
@@ -246,8 +252,7 @@ func (r *registryRunner) apply(c registry.Change) error {
 
 	switch c.Kind {
 	case "", "world":
-		r.worlds.InvalidateWorld(types.NodeID(nodeID))
-		r.change(change.FullSelf(types.NodeID(nodeID)))
+		r.worlds.WorldChanged(types.NodeID(nodeID), c.WorldRevision)
 	case "removed":
 		if r.remove == nil {
 			return errRegistryRemovalUnconfigured
@@ -268,24 +273,53 @@ func (r *registryRunner) apply(c registry.Change) error {
 
 func (r *registryRunner) deferSweep(seq int64) {
 	r.sweepOwed = true
+	r.sweeping = false
 	r.cursor = &seq
 	r.dirty = true
 	r.save()
 }
 
-func (r *registryRunner) refresh(ctx context.Context) error {
-	var sweepErr error
-	if r.refreshNodes != nil {
-		sweepErr = r.refreshNodes(ctx)
+// sweep hands an owed sweep to the cache, once, and takes the obligation off
+// when the cache says the registry has answered about every node.
+//
+// A head with no cursor owes one on every connect: it asked for the tail, so
+// whatever happened between the last stream and this one was never sent to it.
+// A sweep still unsettled from an earlier connect is left to run rather than
+// started again, since every node in it is still marked and still being read.
+func (r *registryRunner) sweep() {
+	if r.cursor == nil {
+		r.sweepOwed = true
+		r.sweeping = false
 	}
 
-	r.worlds.RefreshWorlds(ctx)
+	r.settle()
 
-	return sweepErr
+	if !r.sweepOwed || r.sweeping {
+		return
+	}
+
+	var nodes []types.NodeID
+	if r.nodes != nil {
+		nodes = r.nodes()
+	}
+
+	r.worlds.SweepWorlds(nodes)
+	r.sweeping = true
 }
 
-// deleteRegistryNode is shared by the DELETE API and durable feed. Removing
-// cached state and notifying the batcher happen only after durable deletion.
+// settle takes the sweep obligation off once the sweep handed to the cache
+// has been answered in full.
+func (r *registryRunner) settle() {
+	if r.sweepOwed && r.sweeping && r.worlds.SweepSettled() {
+		r.sweepOwed = false
+		r.sweeping = false
+		r.dirty = true
+	}
+}
+
+// deleteRegistryNode is shared by the DELETE API, the durable feed, and a
+// World read answered that the node is removed. Removing held state and
+// notifying the batcher happen only after durable deletion.
 func (h *Headscale) deleteRegistryNode(id types.NodeID) error {
 	if node, ok := h.state.GetNodeByID(id); ok {
 		removed, err := h.state.DeleteNode(node)
@@ -293,46 +327,28 @@ func (h *Headscale) deleteRegistryNode(id types.NodeID) error {
 			return err
 		}
 
-		h.mapBatcher.InvalidateWorld(id)
+		h.mapBatcher.ForgetWorld(id)
 		h.Change(removed)
 	} else {
-		h.mapBatcher.InvalidateWorld(id)
+		h.mapBatcher.ForgetWorld(id)
 		h.Change(change.NodeRemoved(id))
 	}
 
 	return nil
 }
 
-// Refresh registered identities as well as cached Worlds. A cursor below the
-// compaction floor may have missed removal while the node had no cached World.
-func (h *Headscale) refreshRegistryNodes(ctx context.Context, client *registry.Client) error {
-	limit := h.cfg.RegistryRefreshTimeout
-	if limit <= 0 {
-		limit = types.DefaultRegistryRefreshTimeout
+// registeredNodes is every node on this head, for a sweep to cover. A cursor
+// below the compaction floor may have missed a removal while the node had no
+// held World, so the sweep reads the registered nodes as well as the held ones.
+func (h *Headscale) registeredNodes() []types.NodeID {
+	nodes := h.state.ListNodes()
+	ids := make([]types.NodeID, 0, nodes.Len())
+
+	for _, node := range nodes.All() {
+		ids = append(ids, node.ID())
 	}
 
-	ctx, cancelSweep := context.WithTimeout(ctx, limit)
-	defer cancelSweep()
-
-	var failures error
-
-	for _, node := range h.state.ListNodes().All() {
-		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := client.World(readCtx, registry.NodeID(node.ID().Uint64()))
-
-		cancel()
-
-		if errors.Is(err, registry.ErrRemoved) {
-			err = h.deleteRegistryNode(node.ID())
-		}
-
-		if err != nil && !errors.Is(err, registry.ErrNotRendered) {
-			log.Warn().Err(err).Uint64("node.id", node.ID().Uint64()).Msg("registry sweep could not reconcile node; retained for retry")
-			failures = errors.Join(failures, err)
-		}
-	}
-
-	return failures
+	return ids
 }
 
 // behindHorizon clears a cursor below what Gentility still holds: the events it
@@ -363,6 +379,7 @@ func (r *registryRunner) behindHorizon(err error) bool {
 
 	r.cursor = nil
 	r.sweepOwed = true
+	r.sweeping = false
 	r.dirty = true
 	r.save()
 
@@ -394,7 +411,7 @@ func (r *registryRunner) restore() {
 
 	r.cursor = cache.Cursor
 	r.sweepOwed = cache.SweepOwed || cache.Cursor == nil
-	r.worlds.LoadWorlds(cache.worldsByNodeID())
+	r.worlds.LoadWorlds(cache.worldsByNodeID(), cache.changedByNodeID())
 }
 
 // save writes the cursor and the cache, at most once every saveEvery.
@@ -403,7 +420,11 @@ func (r *registryRunner) save() {
 		return
 	}
 
-	cache := registryCacheOf(r.worlds.SnapshotWorlds(), r.cursor)
+	r.settle()
+
+	worlds, changed := r.worlds.SnapshotWorlds()
+
+	cache := registryCacheOf(worlds, changed, r.cursor)
 	cache.SweepOwed = r.sweepOwed
 
 	err := saveRegistryCache(r.path, cache)

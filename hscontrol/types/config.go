@@ -36,6 +36,8 @@ var (
 	errRegistryBearerExclusive    = errors.New("registry.bearer and registry.bearer_path are mutually exclusive")
 	errRegistryBearerRequired     = errors.New("registry.url is set but no registry bearer was supplied")
 	errRegistryBaseDomainRequired = errors.New("registry.url is set but dns.base_domain is empty")
+	errRegistryReadBudget         = errors.New("registry.read_burst must be 1 or more and registry.read_rate between 1 and 1000")
+	errRegistryDuration           = errors.New("a registry duration must be 0, or a second or more written with its unit, as in 30s")
 	errServerURLSuffix            = errors.New("server_url cannot be part of base_domain in a way that could make the DERP and headscale server unreachable")
 	errServerURLSame              = errors.New("server_url cannot use the same domain as base_domain in a way that could make the DERP and headscale server unreachable")
 	errInvalidPKCEMethod          = errors.New("pkce.method must be either 'plain' or 'S256'")
@@ -133,6 +135,13 @@ type Config struct {
 	// RegistryAuditInterval is how often every held World is read again
 	// to find a change the stream never named. Zero turns the audit off.
 	RegistryAuditInterval time.Duration
+
+	// RegistryReadBurst and RegistryReadRate are the budget every call to
+	// the registry is made from: that many at once, and that many a second
+	// from then on. Both have to stay under what the registry gives this
+	// head.
+	RegistryReadBurst int
+	RegistryReadRate  int
 
 	IPAllocation        IPAllocationStrategy
 	NoisePrivateKeyPath string
@@ -1193,6 +1202,27 @@ const DefaultRegistryRefusedWorldGrace = 30 * time.Second
 // see.
 const DefaultRegistryAuditInterval = time.Hour
 
+// DefaultRegistryReadBurst and DefaultRegistryReadRate are what the head may
+// ask of the registry: 480 calls at once, and 8 a second from then on. A call
+// is a read of a World, a registration, a key rotation or the change stream's
+// request.
+//
+// They are set under what the registry gives one head, which is 600 answers
+// held and 10 more a second unless it is configured otherwise. A head that
+// asked for more than it is given would be refused, and a refused read starts
+// the grace for the node it was about; see [DefaultRegistryRefusedWorldGrace].
+//
+// A registry configured to give the head more can be asked for more: raise
+// both, and keep both under what it gives.
+const (
+	DefaultRegistryReadBurst = 480
+	DefaultRegistryReadRate  = 8
+
+	// maxRegistryReadRate bounds the rate so that the wait between two
+	// reads stays a wait.
+	maxRegistryReadRate = 1000
+)
+
 // registrySettings is the registry channel's configuration, resolved
 // together because the first two are not usable alone.
 type registrySettings struct {
@@ -1201,6 +1231,8 @@ type registrySettings struct {
 	CachePath         string
 	RefusedWorldGrace time.Duration
 	AuditInterval     time.Duration
+	ReadBurst         int
+	ReadRate          int
 }
 
 // resolveRegistry is the registry channel's settings together, because the
@@ -1249,14 +1281,39 @@ func resolveRegistry(baseDomain string) (registrySettings, error) {
 	// Unset and zero are different answers for both of these: zero is an
 	// operator turning the thing off, so the default is taken only when
 	// the key is absent.
-	grace := DefaultRegistryRefusedWorldGrace
-	if viper.IsSet("registry.refused_world_grace") {
-		grace = max(viper.GetDuration("registry.refused_world_grace"), 0)
+	grace, err := registryDuration("registry.refused_world_grace", DefaultRegistryRefusedWorldGrace)
+	if err != nil {
+		return registrySettings{}, err
 	}
 
-	audit := DefaultRegistryAuditInterval
-	if viper.IsSet("registry.audit_interval") {
-		audit = max(viper.GetDuration("registry.audit_interval"), 0)
+	audit, err := registryDuration("registry.audit_interval", DefaultRegistryAuditInterval)
+	if err != nil {
+		return registrySettings{}, err
+	}
+
+	// These two have no "off": a head that may read nothing serves nothing
+	// it has not already got, and would start as if it worked. So a zero or
+	// a negative value refuses to boot rather than being read as a default.
+	burst := DefaultRegistryReadBurst
+	if viper.IsSet("registry.read_burst") {
+		burst = viper.GetInt("registry.read_burst")
+		if burst < 1 {
+			return registrySettings{}, fmt.Errorf("%w: registry.read_burst is %d", errRegistryReadBudget, burst)
+		}
+	}
+
+	rate := DefaultRegistryReadRate
+	if viper.IsSet("registry.read_rate") {
+		rate = viper.GetInt("registry.read_rate")
+		if rate < 1 || rate > maxRegistryReadRate {
+			return registrySettings{}, fmt.Errorf("%w: registry.read_rate is %d", errRegistryReadBudget, rate)
+		}
+	}
+
+	if url != "" && viper.IsSet("registry.refresh_timeout") {
+		log.Warn().
+			Msg("registry.refresh_timeout is set and is no longer read: " +
+				"the sweep it bounded does not hold the change stream up; remove it")
 	}
 
 	return registrySettings{
@@ -1265,7 +1322,43 @@ func resolveRegistry(baseDomain string) (registrySettings, error) {
 		CachePath:         cachePath,
 		RefusedWorldGrace: grace,
 		AuditInterval:     audit,
+		ReadBurst:         burst,
+		ReadRate:          rate,
 	}, nil
+}
+
+// registryDuration reads one of the registry's durations: the default when the
+// key is absent, zero when it is zero (which turns the thing off), and
+// otherwise a duration of a second or more, written with its unit.
+//
+// A bare number refuses to boot. Read as a duration it is nanoseconds: `30`
+// for thirty seconds would be thirty nanoseconds, and a grace of thirty
+// nanoseconds closes a node on the second refusal of its read. So does
+// anything under a second, which no deployment means, and a negative value.
+func registryDuration(key string, fallback time.Duration) (time.Duration, error) {
+	if !viper.IsSet(key) {
+		return fallback, nil
+	}
+
+	raw := strings.TrimSpace(viper.GetString(key))
+	if raw == "0" {
+		return 0, nil
+	}
+
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %s is %q", errRegistryDuration, key, raw)
+	}
+
+	if value == 0 {
+		return 0, nil
+	}
+
+	if value < time.Second {
+		return 0, fmt.Errorf("%w: %s is %q", errRegistryDuration, key, raw)
+	}
+
+	return value, nil
 }
 
 // LoadServerConfig returns the full Headscale configuration to
@@ -1398,6 +1491,8 @@ func LoadServerConfig() (*Config, error) {
 		RegistryCachePath:         registry.CachePath,
 		RegistryRefusedWorldGrace: registry.RefusedWorldGrace,
 		RegistryAuditInterval:     registry.AuditInterval,
+		RegistryReadBurst:         registry.ReadBurst,
+		RegistryReadRate:          registry.ReadRate,
 		IPAllocation:              alloc,
 
 		NoisePrivateKeyPath: util.AbsolutePathFromConfigPath(

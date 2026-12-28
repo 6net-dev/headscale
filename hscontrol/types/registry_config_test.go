@@ -274,16 +274,52 @@ func TestResolveRegistryGraceAndAudit(t *testing.T) {
 		assert.Zero(t, got.AuditInterval)
 	})
 
-	t.Run("a negative one is zero", func(t *testing.T) {
+	// A bare 0, as YAML gives it, is zero too.
+	t.Run("a bare zero is zero", func(t *testing.T) {
 		withViper(t, map[string]any{
 			"registry.url":                 url,
 			"registry.bearer":              bearer,
-			"registry.refused_world_grace": "-5s",
+			"registry.refused_world_grace": 0,
+			"registry.audit_interval":      0,
 		})
 
 		got, err := resolveRegistry(baseDomain)
 		require.NoError(t, err)
 		assert.Zero(t, got.RefusedWorldGrace)
+		assert.Zero(t, got.AuditInterval)
+	})
+
+	// A number with no unit is nanoseconds to a duration: 30 would be a
+	// grace of thirty nanoseconds. It refuses to boot, and so does anything
+	// under a second and anything negative.
+	for _, key := range []string{"registry.refused_world_grace", "registry.audit_interval"} {
+		for name, value := range map[string]any{
+			"a number with no unit":           30,
+			"a number with no unit, in words": "30",
+			"under a second":                  "500ms",
+			"a nanosecond":                    "1ns",
+			"negative":                        "-5s",
+			"not a duration":                  "soon",
+		} {
+			t.Run(key+": "+name+" refuses to boot", func(t *testing.T) {
+				withViper(t, map[string]any{"registry.url": url, "registry.bearer": bearer, key: value})
+
+				_, err := resolveRegistry(baseDomain)
+				require.ErrorIs(t, err, errRegistryDuration)
+			})
+		}
+	}
+
+	t.Run("a second is the least", func(t *testing.T) {
+		withViper(t, map[string]any{
+			"registry.url":                 url,
+			"registry.bearer":              bearer,
+			"registry.refused_world_grace": "1s",
+		})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Equal(t, time.Second, got.RefusedWorldGrace)
 	})
 
 	// A config written for the head before this one still loads: the key
@@ -298,4 +334,55 @@ func TestResolveRegistryGraceAndAudit(t *testing.T) {
 		_, err := resolveRegistry(baseDomain)
 		require.NoError(t, err)
 	})
+}
+
+// What the head may ask of the registry: 480 reads at once and 8 a second
+// unless it is told otherwise, and never nothing.
+func TestResolveRegistryReadBudget(t *testing.T) {
+	const (
+		bearer     = "bearer-from-config-marker" //nolint:gosec // test marker, not a real credential
+		url        = "https://gentility.example"
+		baseDomain = "overlay.example"
+	)
+
+	t.Run("unset falls back to the defaults", func(t *testing.T) {
+		withViper(t, map[string]any{"registry.url": url, "registry.bearer": bearer})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Equal(t, 480, got.ReadBurst)
+		assert.Equal(t, 8, got.ReadRate)
+	})
+
+	t.Run("set is honoured", func(t *testing.T) {
+		withViper(t, map[string]any{
+			"registry.url":        url,
+			"registry.bearer":     bearer,
+			"registry.read_burst": 4800,
+			"registry.read_rate":  80,
+		})
+
+		got, err := resolveRegistry(baseDomain)
+		require.NoError(t, err)
+		assert.Equal(t, 4800, got.ReadBurst)
+		assert.Equal(t, 80, got.ReadRate)
+	})
+
+	for name, settings := range map[string]map[string]any{
+		"a burst of zero":      {"registry.read_burst": 0},
+		"a negative burst":     {"registry.read_burst": -1},
+		"a rate of zero":       {"registry.read_rate": 0},
+		"a negative rate":      {"registry.read_rate": -8},
+		"a rate past the most": {"registry.read_rate": 1001},
+		"a rate in words":      {"registry.read_rate": "fast"},
+	} {
+		t.Run(name+" refuses to boot", func(t *testing.T) {
+			settings["registry.url"] = url
+			settings["registry.bearer"] = bearer
+			withViper(t, settings)
+
+			_, err := resolveRegistry(baseDomain)
+			require.ErrorIs(t, err, errRegistryReadBudget)
+		})
+	}
 }

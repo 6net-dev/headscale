@@ -112,6 +112,14 @@ What makes the head read is the change stream:
   answered is therefore a minute behind with up to 480 nodes, and one round of
   all its nodes behind with more. One whose reads are not answered either
   serves what it last held, for as long as that lasts.
+- **The stream comes back.** After a failed attempt the head asks for the
+  stream again after a delay that doubles from three seconds to a minute. The
+  delay is cut when the registry answers a read: if the last attempt at the
+  stream met nothing at all (no connection, no response), the stream is asked
+  for at once, one time in each outage. An attempt the registry answered with
+  a refusal is not followed early; the delay stands. What this means for a
+  change made while the stream is down is under
+  [A read the registry refuses](#a-read-the-registry-refuses), below.
 - **Once an hour** (`registry.audit_interval`) each World is read again
   whatever the stream said. A difference no event announces within thirty
   seconds is an event the stream lost: it is applied, logged at **Error** and
@@ -337,9 +345,10 @@ So for an operator:
   is read within seconds of its return, ahead of everything else. A change
   made while the stream is down is picked up within a minute of the registry
   answering again: the stream is asked for again at intervals that grow to a
-  minute, each World is read again once it is a minute old while the stream is
-  down, and whichever of the two comes first carries the change. (With more
-  than 480 nodes the once-a-minute reads take a round of all of them.)
+  minute, or as soon as a read is answered, each World is read again once it is
+  a minute old while the stream is down, and whichever of the two comes first
+  carries the change. (With more than 480 nodes the once-a-minute reads take a
+  round of all of them.)
 - **A registry that is up and refuses one node's read** while it answers
   others closes that node, and no other, thirty seconds after it began
   refusing, and opens it again when the read is answered.

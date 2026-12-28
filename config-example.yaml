@@ -72,12 +72,22 @@ trusted_proxies: []
 # `refused_world_grace` is how long a node whose changed world the registry
 # refuses to give (a 429, a 5xx) keeps its last one. Past it the node is served
 # its own addresses and nothing else until the read lands. It is counted only
-# while the registry is there: a registry that is stopped or restarting closes
-# no node, however long it is away. It defaults to 30s; 0 never closes a node.
+# across reads the registry refuses, and for a 5xx only while its change stream
+# is still speaking: a registry that is stopped or restarting closes no node,
+# however long it is away. It defaults to 30s; 0 never closes a node.
 #
 # `audit_interval` is how often every world is read again whatever the change
 # stream said, so that a lost event is found. It defaults to 1h; 0 turns it
 # off.
+#
+# Both are written with their unit and are 0 or a second or more: a bare `30`
+# refuses to boot.
+#
+# `read_burst` and `read_rate` are how many calls the head may make of the
+# registry at once and how many more each second: reads of worlds,
+# registrations, key rotations and the change stream's request together. They
+# default to 480 and 8, and must stay below what the registry allows one head.
+# Zero or less refuses to boot.
 #
 # `dns.base_domain` below MUST equal the registry's OVERLAY_BASE_DOMAIN — it
 # is the domain the rendered world's names are composed under, and a head
@@ -91,6 +101,8 @@ trusted_proxies: []
 #   cache_path: /var/lib/headscale/registry-cache.json
 #   refused_world_grace: 30s
 #   audit_interval: 1h
+#   read_burst: 480
+#   read_rate: 8
 
 # The Noise section includes specific configuration for the
 # TS2021 Noise protocol

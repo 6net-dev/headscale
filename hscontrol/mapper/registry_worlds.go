@@ -3,6 +3,7 @@ package mapper
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -34,25 +35,41 @@ const (
 	// connection per node would recover from a blip by causing an outage.
 	worldReaders = 8
 
-	// worldReadPace is the ceiling on every read that is not the first one
-	// a change or a map build asks for: retries, the sweep, the audit and
-	// the re-reads of a head whose stream is down all share it. Eight a
-	// second, so a head refused everything asks 480 times a minute however
-	// many nodes it holds.
-	worldReadPace = time.Second / 8
+	// worldReadPace is how often a read is made from the queue, at the
+	// default [types.DefaultRegistryReadRate]: retries, the sweep, the
+	// audit, the re-reads of a head whose stream is down, and every first
+	// read the budget had nothing for. Eight a second, so a head refused
+	// everything asks 480 times a minute however many nodes it holds.
+	worldReadPace = time.Second / types.DefaultRegistryReadRate
 
 	// A node whose read failed is asked about again after worldRetryFirst,
 	// doubling to worldRetryMax. A node that has been closed is asked about
-	// every worldRetryClosed, because every second it stays closed is a
-	// second a device is cut off.
-	worldRetryFirst  = 250 * time.Millisecond
-	worldRetryMax    = 5 * time.Second
-	worldRetryClosed = time.Second
+	// after worldRetryClosed, because every second it stays closed is a
+	// second a device is cut off, and then at twice the wait each time it
+	// is refused again, up to worldRetryClosedMax: a registry that goes on
+	// refusing is not helped by being asked the same thing every second,
+	// and the reads are wanted for the nodes named since.
+	worldRetryFirst     = 250 * time.Millisecond
+	worldRetryMax       = 5 * time.Second
+	worldRetryClosed    = time.Second
+	worldRetryClosedMax = 30 * time.Second
 
-	// worldProbeEvery is how often a head whose stream has just connected
-	// asks for a World it already holds, until one is given. See
-	// [worldStore.failed] for what that answer is needed for.
-	worldProbeEvery = 5 * time.Second
+	// worldRefusalGap is the most that the wait between two refused reads
+	// counts for. It is as long as a node that is named and unread waits
+	// to be asked about again, so refusals that come one after another
+	// count in full, and two that are far apart, on a head that asked
+	// nothing in between, count this and no more: the head's own waiting
+	// is not the registry refusing.
+	worldRefusalGap = worldRetryMax
+
+	// A node the registry has rendered nothing for is asked about again
+	// when its device asks, after worldRetryMax and then at twice the wait
+	// each time, up to worldUnservedMax, whatever the answer was.
+	worldUnservedMax = time.Minute
+
+	// unusableSaidEvery is how often one node's unusable answer is said at
+	// Error.
+	unusableSaidEvery = time.Minute
 
 	// missedEventWait is how long the head waits for the stream to name a
 	// difference the audit found before it calls the event missed.
@@ -68,7 +85,6 @@ const (
 	readSweep  = "sweep"  // the head (re)started or lost its place in the stream
 	readAudit  = "audit"  // the hourly check that no event was missed
 	readTTL    = "ttl"    // the stream is down and the World is a minute old
-	readProbe  = "probe"  // the stream has just connected; is the registry giving Worlds
 )
 
 const prometheusNamespace = "headscale"
@@ -121,6 +137,12 @@ const (
 	// registry that is not there.
 	readFaulted
 
+	// readUnusable: the registry answered 200, and what it sent is not a
+	// World for this node: a body this head cannot decode, one past the
+	// size a document may be, or another node's World. The registry is
+	// there, by its own 200, and is not giving this node's World.
+	readUnusable
+
 	// readUnreached: nothing answered. A refused connection, a timeout, a
 	// body cut off.
 	readUnreached
@@ -136,6 +158,8 @@ func (r readResult) String() string {
 		return "refused"
 	case readFaulted:
 		return "faulted"
+	case readUnusable:
+		return "unusable"
 	case readUnreached:
 		return "unreached"
 	default:
@@ -144,7 +168,10 @@ func (r readResult) String() string {
 }
 
 func classifyRead(err error) readResult {
-	var status *registry.StatusError
+	var (
+		status *registry.StatusError
+		body   *registry.BodyError
+	)
 
 	switch {
 	case err == nil:
@@ -153,6 +180,8 @@ func classifyRead(err error) readResult {
 		return readNone
 	case errors.Is(err, registry.ErrRateLimited):
 		return readRefused
+	case errors.As(err, &body), errors.Is(err, errWorldOfAnotherNode), errors.Is(err, errNoDocument):
+		return readUnusable
 	case errors.As(err, &status),
 		errors.Is(err, registry.ErrUnauthorized),
 		errors.Is(err, registry.ErrInvalidRequest):
@@ -174,6 +203,11 @@ func answered(err error) bool {
 
 // errNoDocument is a read that reported success and carried nothing.
 var errNoDocument = errors.New("registry: world read returned no document")
+
+// errWorldOfAnotherNode is a World that names a node other than the one it
+// was asked for. Filed under the node asked for, it would be one node served
+// another's addresses and paths.
+var errWorldOfAnotherNode = errors.New("registry: the world given is another node's")
 
 // worldEntry is what the head holds about one node's World.
 type worldEntry struct {
@@ -224,15 +258,50 @@ type worldEntry struct {
 	// giving this node's changed World; counted is the last time it said
 	// so, zero while it cannot be told to be there. closed is the grace
 	// run out. See [worldStore.failed].
-	refused  time.Duration
-	counted  time.Time
-	closed   bool
-	closedAt time.Time
+	//
+	// base is the store's count of refusal ([worldStore.refusedSoFar]) as
+	// it stood when the node was named: the registry refusing the head's
+	// reads at all counts against every node named and unread, from when
+	// it was named. began is the wall time
+	// this node's refusals began, which is what the disk carries across a
+	// restart. shutTries is how many reads have failed since it was closed.
+	refused   time.Duration
+	counted   time.Time
+	base      time.Duration
+	began     time.Time
+	closed    bool
+	closedAt  time.Time
+	shutTries int
+
+	// asks is how many times in a row the registry has been asked about
+	// this node while it had nothing to be served, and askAt when a map
+	// build may next ask. See [worldEntry.unserved].
+	asks  int
+	askAt time.Time
+
+	// saidUnusable is when an unusable answer about the node was last said
+	// at Error.
+	saidUnusable time.Time
 
 	// audited is when the audit found a document the stream had not named,
 	// and auditedFrom the revision held before. See [worldStore.missed].
 	audited     time.Time
 	auditedFrom int64
+
+	// demanded is when a map build needed a read of this node and the
+	// budget had none to give: a device is waiting on it. It is taken off
+	// when the registry is next asked about the node.
+	demanded time.Time
+
+	// missed: a map was built for a node that may see this one, with
+	// nothing held to show of it. When a World for it lands, the nodes
+	// that can see it are built again. See [worldStore.look].
+	missed bool
+
+	// placed orders the World a registration handed over against the
+	// reads: a read that began before it is not an answer about it. See
+	// [worldStore.seed].
+	placed uint64
 
 	// flight is the read in progress, if there is one. There is never a
 	// second.
@@ -282,7 +351,23 @@ func (e *worldEntry) demands() bool {
 // World was ever held, and the registry's answer was that there is none, short
 // of the node being removed.
 func (e *worldEntry) unserved() bool {
-	return e.world == nil && e.none != nil && !errors.Is(e.none, registry.ErrRemoved)
+	return e.world == nil && e.unanswered()
+}
+
+// unanswered says whether the registry's last word on the node was that it
+// has no World for it, short of the node being removed: unknown, nothing
+// rendered, or a shape this head cannot enforce.
+//
+// That answer is acted on at once and is not the end of it. A node unknown
+// today is rendered tomorrow, and the stream is what should say so; but a
+// node that was served and is now served nothing is a device cut off, and it
+// is not left to the stream alone, or to the audit an hour later. It is asked
+// about again after [worldRetryMax], then at twice the wait each time up to
+// [worldUnservedMax], from the same budget as every other read: by the queue
+// when the head holds a World it was once given for the node, and when the
+// node's own device asks for its map otherwise.
+func (e *worldEntry) unanswered() bool {
+	return e.none != nil && !errors.Is(e.none, registry.ErrRemoved)
 }
 
 // worldFlight is one read in progress. seq orders it against the events and
@@ -332,11 +417,19 @@ type worldStore struct {
 	// ttl and audit are how old a held World may grow before it is asked
 	// about again with the stream down and with it up. grace is how long a
 	// named node the registry is refusing keeps its last World; zero never
-	// closes one. pace is [worldReadPace].
+	// closes one.
 	ttl   time.Duration
 	audit time.Duration
 	grace time.Duration
-	pace  time.Duration
+
+	// Every read the head makes of a World is paid for from one budget:
+	// burst reads held, one more every pace. credit is what is held now, as
+	// the time it took to earn, and filled is when it was last brought up
+	// to date. See [worldStore.spend].
+	pace   time.Duration
+	burst  int
+	credit time.Duration
+	filled time.Time
 
 	// wake has the maps of these nodes built again, and is set before the
 	// store is used. It is called with no lock held.
@@ -353,15 +446,44 @@ type worldStore struct {
 	// seq numbers the flights, events and sweeps in the order they happen.
 	seq uint64
 
-	// feedUp is whether the change stream is connected, feedAt when it last
-	// connected, and gives whether any World read has been answered since.
+	// feedUp is whether the change stream is connected, and feedAt when it
+	// last connected. line is whether the stream has said anything, a
+	// keepalive included, since the last fault that was counted as a
+	// refusal; see [worldStore.failed].
 	feedUp bool
 	feedAt time.Time
-	gives  bool
+	line   bool
 
-	// paced is when the last paced read was started; probed the last probe.
-	paced  time.Time
-	probed time.Time
+	// refusedTotal is how long, in all, the registry is known to have been
+	// there and refusing this head's reads: the time between one refused
+	// read and the next, with nothing else heard in between. refusedAt is
+	// the last read it refused, zero once anything else has been heard.
+	// refusing is whether it has refused any read since it last gave one.
+	// See [worldStore.failed].
+	refusedTotal time.Duration
+	refusedAt    time.Time
+	refusing     bool
+
+	// paced is when the last read from the queue was started. turn counts
+	// those reads, and is what shares them out between the kinds of node
+	// waiting; see [worldStore.pick].
+	paced time.Time
+	turn  uint64
+
+	// waiting is whether the queue had a node to read when it was last
+	// looked at; see [worldStore.spend].
+	waiting bool
+
+	// calls is how many calls that are not reads of a World are waiting
+	// for the budget, and yield whether the next read it earns is the
+	// queue's because a call took the last. See [worldStore.admit].
+	calls int
+	yield bool
+	sleep func(ctx context.Context, d time.Duration) error
+
+	// unsaved is signalled when what [worldStore.snapshot] answers has
+	// changed, for the runner to write the cache file.
+	unsaved chan struct{}
 
 	// removed deletes a node the registry says is removed. It is called
 	// with no lock held.
@@ -371,33 +493,177 @@ type worldStore struct {
 }
 
 func newWorldStore(source worldSource) *worldStore {
-	return &worldStore{
+	s := &worldStore{
 		source:  source,
 		now:     time.Now,
 		ttl:     defaultWorldTTL,
 		audit:   types.DefaultRegistryAuditInterval,
 		grace:   types.DefaultRegistryRefusedWorldGrace,
-		pace:    worldReadPace,
 		slots:   make(chan struct{}, worldReaders),
 		entries: make(map[types.NodeID]*worldEntry),
+		unsaved: make(chan struct{}, 1),
+		sleep:   sleepFor,
+	}
+	s.budget(types.DefaultRegistryReadBurst, types.DefaultRegistryReadRate)
+
+	return s
+}
+
+// budget sets what the head may ask of the registry: burst reads at once, and
+// rate a second from then on. The budget starts full. It is set before the
+// store is used.
+func (s *worldStore) budget(burst, rate int) {
+	s.pace = time.Second / time.Duration(rate)
+	s.burst = burst
+	s.credit = time.Duration(burst) * s.pace
+	s.filled = time.Time{}
+}
+
+// spend takes one read out of the budget and says whether there was one.
+//
+// # One budget for every read
+//
+// The registry answers one head a set number of times a minute and refuses it
+// after that, and a refusal is not free: it starts the grace for the node it
+// was about. A head that asked as fast as events arrived could empty the
+// registry's allowance by itself — three thousand nodes renamed at once is
+// three thousand reads — and then close its own nodes on the refusals it had
+// earned.
+//
+// So every read of a World is paid for here, the first read an event or a map
+// build asks for included. While the budget holds a read, a first read is made
+// at once. When it does not, the node waits in the queue [worldStore.pump]
+// reads from, one read a pace, and is not refused anything meanwhile. The head
+// therefore never asks more than burst + rate a second, and the two are set
+// below what the registry gives it.
+//
+// atOnce is a first read asking to be made now rather than from the queue.
+// While nodes are waiting in the queue it is given a read only if one is left
+// over for the queue's next: the read the budget earns each pace belongs to
+// whoever has waited longest, and a node named this instant is not that.
+//
+// Called with the lock held.
+func (s *worldStore) spend(now time.Time, atOnce bool) bool {
+	s.refill(now)
+
+	// A call that is not a read goes ahead of the reads: see
+	// [worldStore.admit]. The queue's read goes ahead of it only when a
+	// call took the read before.
+	if s.calls > 0 && (atOnce || !s.yield) {
+		return false
+	}
+
+	needed := s.pace
+	if atOnce && s.waiting {
+		needed += s.pace
+	}
+
+	if s.credit < needed {
+		return false
+	}
+
+	s.credit -= s.pace
+
+	if !atOnce {
+		s.yield = false
+	}
+
+	return true
+}
+
+// refill brings the budget up to date. Called with the lock held.
+func (s *worldStore) refill(now time.Time) {
+	if !s.filled.IsZero() {
+		s.credit = min(s.credit+now.Sub(s.filled), time.Duration(s.burst)*s.pace)
+	}
+
+	s.filled = now
+}
+
+// admit waits until the budget has a read to spare and spends it on a call
+// that is not a read of a World: a registration, a key rotation, the change
+// stream's own request.
+//
+// # Every call is in the budget
+//
+// The budget is for every call the head makes of the registry, not for its
+// reads alone. A head that paid for its reads here and made its other calls
+// beside them would ask more than its settings say whenever many devices
+// enrolled at once, and would be refused reads for it.
+//
+// So those calls are paid for here too, and go ahead of the reads: a device is
+// waiting on a registration with a connection held open, and the change
+// stream is what tells the head there is anything to read. They do not take
+// every read, though. While the queue has a node waiting, a call and the queue
+// take turn about, so that devices enrolling one after another cannot hold
+// back the read of a node whose access was taken away.
+//
+// It returns the context's error if the wait ends first, and the caller says
+// what that means to whoever asked.
+func (s *worldStore) admit(ctx context.Context) error {
+	s.mu.Lock()
+	s.calls++
+
+	defer func() {
+		s.calls--
+		s.mu.Unlock()
+	}()
+
+	for {
+		s.refill(s.now())
+
+		if s.credit >= s.pace && (!s.yield || !s.waiting) {
+			s.credit -= s.pace
+			s.yield = s.waiting
+
+			return nil
+		}
+
+		// Until the budget has earned a read; or, with one in hand that
+		// is the queue's, until the queue has had the time to take it.
+		wait := max(s.pace-s.credit, s.pace/4)
+
+		s.mu.Unlock()
+		err := s.sleep(ctx, wait)
+		s.mu.Lock()
+
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// sleepFor waits out d, or returns the context's error if that comes first.
+func sleepFor(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
 // view is one node's World for a map build that shows it to another node,
 // waiting up to wait for a read only where [worldEntry.demands] says the build
-// should.
+// should and the budget has a read for it.
 func (s *worldStore) view(nodeID types.NodeID, wait time.Duration) worldView {
 	return s.look(nodeID, wait, false)
 }
 
 // own is a node's World for its own map. It is [worldStore.view] and one read
 // more: a node with nothing to be served, whose only answer so far is that the
-// registry has no World for it, is asked about again when its map is, and no
-// more often than every [worldRetryMax].
+// registry has no World for it, is asked about again when its map is.
 //
 // That node's device is being refused its map and asks again every few
 // seconds. What it is waiting for is a World rendered for the first time, and
-// whether it gets one should not rest on the stream naming it.
+// whether it gets one should not rest on the stream naming it. But how often
+// the registry is asked is not left to the device: the first time again after
+// [worldRetryMax], then at twice the wait each time, up to [worldUnservedMax],
+// whether the registry answered or refused; and from the same budget as every
+// other read.
 func (s *worldStore) own(nodeID types.NodeID, wait time.Duration) worldView {
 	return s.look(nodeID, wait, true)
 }
@@ -408,12 +674,27 @@ func (s *worldStore) look(nodeID types.NodeID, wait time.Duration, again bool) w
 	var flight *worldFlight
 
 	e := s.entries[nodeID]
+	now := s.now()
 
-	switch {
-	case e == nil || e.demands():
-		flight = s.fly(nodeID, readDemand)
-	case again && e.unserved() && s.now().Sub(e.asked) >= worldRetryMax:
-		flight = s.fly(nodeID, readDemand)
+	if e == nil || e.demands() || (again && e.unserved() && !now.Before(e.askAt)) {
+		switch {
+		case e != nil && e.flight != nil:
+			flight = e.flight
+		case s.spend(now, true):
+			flight = s.fly(nodeID, readDemand)
+		default:
+			// Nothing to read it with now. The build is served what
+			// is held, and the node goes to the front of the queue's
+			// nodes that are not closed: a device is waiting on it.
+			if e == nil {
+				e = &worldEntry{}
+				s.entries[nodeID] = e
+			}
+
+			if e.demanded.IsZero() {
+				e.demanded = now
+			}
+		}
 	}
 
 	s.mu.Unlock()
@@ -435,6 +716,14 @@ func (s *worldStore) look(nodeID types.NodeID, wait time.Duration, again bool) w
 	e = s.entries[nodeID]
 	if e == nil {
 		return worldView{}
+	}
+
+	// A map that shows this node to another is about to be built with
+	// nothing to show of it: the read was not answered inside the wait, or
+	// there was nothing to make it with. Whoever can see the node is built
+	// again when a World for it lands; see [worldStore.gave].
+	if !again && e.world == nil && e.none == nil {
+		e.missed = true
 	}
 
 	return worldView{world: e.world, none: e.none, err: e.err, closed: e.closed}
@@ -479,6 +768,8 @@ func (s *worldStore) read(nodeID types.NodeID, flight *worldFlight, reason strin
 	case err != nil:
 	case world == nil:
 		err = errNoDocument
+	case world.HeadNodeID != registry.NodeID(nodeID.Uint64()):
+		err = fmt.Errorf("%w: asked for node %d, given %q", errWorldOfAnotherNode, nodeID, world.HeadNodeID)
 	default:
 		err = supportedWorld(world)
 	}
@@ -512,6 +803,9 @@ func (s *worldStore) settle(
 	result := classifyRead(err)
 	registryWorldReads.WithLabelValues(reason, result.String()).Inc()
 
+	now := s.now()
+	counts := s.heard(result, now)
+
 	// A node forgotten while it was being read stays forgotten: the answer
 	// is about a node the head no longer has.
 	e := s.entries[nodeID]
@@ -520,29 +814,49 @@ func (s *worldStore) settle(
 	}
 
 	e.flight = nil
-
-	now := s.now()
+	e.demanded = time.Time{}
 	e.asked = now
 
 	var wakes []types.NodeID
 
-	switch result {
-	case readGave:
+	switch {
+	case (result == readGave || result == readNone) && flight.seq < e.placed:
+		// The registry handed the head a World for this node after
+		// this read began, so what the read says is from before it and
+		// may be older. It is not held, and the node is read again.
+		s.seq++
+		e.unverified = true
+		e.unverifiedAt = s.seq
+
+		log.Debug().
+			Uint64("node.id", nodeID.Uint64()).
+			Msg("a world read began before the registry handed over the world held; reading the node again")
+	case result == readGave:
 		wakes = s.gave(nodeID, e, flight, world, reason, now)
-	case readNone:
+	case result == readNone:
 		wakes = s.gaveNone(nodeID, e, flight, err, reason, now)
-	case readRefused, readFaulted, readUnreached:
-		wakes = s.failed(nodeID, e, err, result, now)
+	default:
+		wakes = s.failed(nodeID, e, err, result, counts, now)
+	}
+
+	// A node the registry says it has no World for is asked about again,
+	// each time later than the last, until it is given one or is removed:
+	// see [worldEntry.unanswered].
+	if e.unanswered() {
+		e.asks++
+		e.askAt = now.Add(min(worldRetryMax<<min(e.asks-1, 4), worldUnservedMax))
+	} else {
+		e.asks = 0
+		e.askAt = time.Time{}
 	}
 
 	// An event or a sweep that arrived while this read was in progress may
 	// not be covered by its answer. That is a first read still owed, so it
-	// is made at once rather than left to the pace.
-	if result == readGave || result == readNone {
-		switch {
-		case e.named:
+	// is made at once if the budget has it, and from the queue if not.
+	if (result == readGave || result == readNone) && (e.named || e.unverified) && s.spend(now, true) {
+		if e.named {
 			s.fly(nodeID, readChange)
-		case e.unverified:
+		} else {
 			s.fly(nodeID, readSweep)
 		}
 	}
@@ -558,6 +872,137 @@ func (s *worldStore) settle(
 	return wakes, nil
 }
 
+// heard records what one answer says about the registry itself, whichever node
+// it was about, and answers whether it counts as the registry being there and
+// refusing. See [worldStore.failed] for what counts and why.
+//
+// Called with the lock held.
+func (s *worldStore) heard(result readResult, now time.Time) bool {
+	switch result {
+	case readGave, readNone:
+		// The registry is giving again. A closed node has been waiting
+		// out a backoff that was for a registry that refused, so each is
+		// asked about now.
+		if s.refusing {
+			for _, e := range s.entries {
+				if e.closed {
+					e.next = now
+					e.shutTries = 0
+				}
+			}
+		}
+
+		s.refusing = false
+		s.heardOther()
+
+		return false
+	case readRefused:
+	case readFaulted, readUnusable:
+		// Something answered, and it may not have been the registry.
+		// It is taken to be the registry only if the stream has said
+		// something since the last such answer was counted. One that
+		// is not counted says nothing either way: it is not added,
+		// and it does not end the stretch.
+		if !s.line {
+			return false
+		}
+
+		s.line = false
+	case readUnreached:
+		s.heardOther()
+
+		return false
+	}
+
+	if !s.refusedAt.IsZero() {
+		s.refusedTotal += min(now.Sub(s.refusedAt), worldRefusalGap)
+	}
+
+	s.refusedAt = now
+	s.refusing = true
+
+	return true
+}
+
+// streamLine is told of every line the change stream delivers, keepalives
+// included: the registry is there.
+func (s *worldStore) streamLine() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.line = true
+}
+
+// heardOther ends the stretch of refusal being counted: the time since the
+// last refused read is not added. A node named during that time was given a
+// base that had it added, and is put back. Called with the lock held.
+func (s *worldStore) heardOther() {
+	if s.refusedAt.IsZero() {
+		return
+	}
+
+	s.refusedAt = time.Time{}
+
+	for _, e := range s.entries {
+		e.base = min(e.base, s.refusedTotal)
+	}
+}
+
+// refusedSoFar is the head's count of refusal as a node named now takes it for
+// its base: what has been counted, and the time since the last refused read,
+// which is counted if the next thing heard is a refusal and must not be
+// counted against a node that was not yet named for it. Called with the lock
+// held.
+func (s *worldStore) refusedSoFar(now time.Time) time.Duration {
+	if s.refusedAt.IsZero() {
+		return s.refusedTotal
+	}
+
+	return s.refusedTotal + min(now.Sub(s.refusedAt), worldRefusalGap)
+}
+
+// refusedFor is how long the registry is known to have been there and not
+// giving this node's changed World: by refusing the node's own reads, or by
+// refusing the head's reads since the node was named, whichever is the
+// longer. Called with the lock held.
+func (s *worldStore) refusedFor(e *worldEntry) time.Duration {
+	return max(e.refused, s.refusedTotal-e.base)
+}
+
+// shut closes a node whose grace has run out. Called with the lock held.
+func (s *worldStore) shut(nodeID types.NodeID, e *worldEntry, now time.Time, err error) {
+	refused := s.refusedFor(e)
+
+	e.closed = true
+	e.closedAt = now
+	e.shutTries = 0
+	e.next = now.Add(worldRetryClosed)
+
+	if e.began.IsZero() {
+		e.began = now.Add(-refused)
+	}
+
+	log.Warn().
+		Err(err).
+		Uint64("node.id", nodeID.Uint64()).
+		Int64("world.revision.wanted", e.wanted).
+		Dur("refused.for", refused).
+		Dur("unread.for", now.Sub(e.since)).
+		Msg("the registry has refused a changed world past the grace; " +
+			"the node is closed until it is read")
+
+	s.touch()
+}
+
+// touch says that what [worldStore.snapshot] answers has changed. Called with
+// the lock held; it never waits.
+func (s *worldStore) touch() {
+	select {
+	case s.unsaved <- struct{}{}:
+	default:
+	}
+}
+
 // gave records a World the registry gave.
 func (s *worldStore) gave(
 	nodeID types.NodeID,
@@ -567,10 +1012,6 @@ func (s *worldStore) gave(
 	reason string,
 	now time.Time,
 ) []types.NodeID {
-	if s.feedUp {
-		s.gives = true
-	}
-
 	last := e.world
 	if e.none != nil {
 		last = nil
@@ -610,8 +1051,14 @@ func (s *worldStore) gave(
 	// Whether a map may have been built without this node, or with it
 	// refused: one that failed to be read, or one the registry said was
 	// not there.
-	wasMissing := last == nil && (e.none != nil || e.attempts > 0)
+	wasMissing := last == nil && (e.none != nil || e.attempts > 0 || e.missed)
 	wasClosed := e.closed
+
+	e.missed = false
+
+	if !same || e.named || e.closed || !e.began.IsZero() {
+		s.touch()
+	}
 
 	e.world = world
 	e.none = nil
@@ -625,8 +1072,10 @@ func (s *worldStore) gave(
 	}
 
 	// The nodes that can see this one are woken only when what they are
-	// shown of it moved. A first read at a cold start wakes nobody: the
-	// build that needed the document waited for it.
+	// shown of it moved. A first read at a cold start wakes nobody when the
+	// build that needed the document waited for it; when a build went
+	// ahead without it, every node that can see this one is built again,
+	// which is as many nodes as its World's addresses are named to.
 	if wasMissing || (last != nil && shownToPeers(last, world)) {
 		wakes = append(wakes, s.viewers(nodeID, last, world)...)
 	}
@@ -645,10 +1094,6 @@ func (s *worldStore) gaveNone(
 	reason string,
 	now time.Time,
 ) []types.NodeID {
-	if s.feedUp {
-		s.gives = true
-	}
-
 	hadWorld := e.world != nil && e.none == nil
 	last := e.world
 
@@ -659,6 +1104,10 @@ func (s *worldStore) gaveNone(
 			Err(err).
 			Uint64("node.id", nodeID.Uint64()).
 			Msg("the registry has no world for the node; serving it nothing")
+	}
+
+	if hadWorld || e.named || e.closed {
+		s.touch()
 	}
 
 	e.none = err
@@ -697,8 +1146,11 @@ func (s *worldStore) clear(e *worldEntry, flight *worldFlight, revision int64) {
 	e.next = time.Time{}
 	e.refused = 0
 	e.counted = time.Time{}
+	e.base = s.refusedTotal
+	e.began = time.Time{}
 	e.closed = false
 	e.closedAt = time.Time{}
+	e.shutTries = 0
 }
 
 // failed records a read that gave nothing, and decides what the node is
@@ -716,28 +1168,81 @@ func (s *worldStore) clear(e *worldEntry, flight *worldFlight, revision int64) {
 // only across time the registry is known to be there and not giving:
 //
 //   - A 429 is the registry's own word, and always counts.
-//   - Any other status ([readFaulted]) counts only while the change stream is
-//     connected AND some World read has been answered since it connected. A
-//     registry that is starting slowly may accept the stream and answer 503
-//     to every read; until it has given one World it has not shown that it is
-//     giving them. [worldProbeEvery] is the read that finds that out on a
-//     quiet head.
+//   - Anything else that is not an answer about the node — a 5xx, a 410, a 404
+//     in nobody's words ([readFaulted]), or a 200 that is not this node's
+//     World ([readUnusable]) — may be the registry failing, and may be
+//     whatever stands in front of a registry that has gone. It counts only if
+//     the change stream has said something, a keepalive included, since the
+//     last such answer was counted: the stream is the registry's own voice,
+//     and a registry that has died behind a proxy stops speaking on it while
+//     the proxy goes on answering reads. One fault is counted for each line of
+//     the stream, so a registry that is alive and failing closes a node more
+//     slowly than one that says 429, and one that has died closes none.
 //   - A read nothing answered never counts: a refused connection and a
-//     timeout are what a registry that is away looks like, and the stream's
-//     idle watchdog takes a minute to notice one that went without saying so.
+//     timeout are what a registry that is away looks like.
 //
-// The clock is paused, not reset, by a failure that does not count, and the
-// time between two that do is taken to have been refusal throughout. It is
+// What is counted is the time between one read that counts and the next, and
+// no more than [worldRefusalGap] of it: a node is asked about again within
+// that, so refusals that follow one another count in full, and two refusals
+// with the head's own waiting between them count as little as if they had
+// followed. The count is paused, not reset, by a registry that is away. It is
 // only moved by attempts, so a node is closed by a refused read made at or
-// after the grace's end and never by a timer: a node waiting its turn under
-// the pace is not being refused.
+// after the grace's end and never by a timer: a node waiting its turn in the
+// queue while the registry answers is not being refused.
+//
+// # Whose refusal counts
+//
+// Two clocks run, and a node is closed by whichever reaches the grace first
+// ([worldStore.refusedFor]).
+//
+// One is the node's own: the time between refusals of its own reads. That is
+// the registry giving other nodes and not this one.
+//
+// The other is the head's: the time between one refusal of ANY read and the
+// next, with nothing else heard in between ([worldStore.heard]). It counts
+// against every node named and unread, from when it was named, whether or not
+// that node has been asked about. A registry that refuses everything gets
+// asked about only as many nodes as the budget reaches, and a node named
+// behind them would otherwise never be asked, never be refused, and never be
+// closed.
+//
+// An answer in between is not counted and takes nothing off. So a head working
+// through its own queue, with nothing refused, counts nothing; one whose reads
+// are mostly answered counts next to nothing, because a refusal with answers
+// either side of it adds no time; and one that is refused nearly everything
+// counts nearly all of it, whatever the odd answer says. A count that started
+// again at every answer would be put off for good by a registry that gave one
+// read in thirty seconds.
+//
+// # A restart is not an answer
+//
+// The wall time a node's refusals began is written to the disk with the nodes
+// that are closed ([worldStore.snapshot]). A head that starts again takes the
+// refusal to have gone on while it was down: a node part-way through the
+// grace has what was left of it, and one past it starts closed. Otherwise a
+// head restarted every few seconds would hand the grace out afresh each time.
 func (s *worldStore) failed(
 	nodeID types.NodeID,
 	e *worldEntry,
 	err error,
 	result readResult,
+	counts bool,
 	now time.Time,
 ) []types.NodeID {
+	if result == readUnusable && (e.saidUnusable.IsZero() || now.Sub(e.saidUnusable) >= unusableSaidEvery) {
+		e.saidUnusable = now
+
+		event := log.Error().Err(err).Uint64("node.id", nodeID.Uint64())
+
+		var body *registry.BodyError
+		if errors.As(err, &body) {
+			event = event.Int("body.bytes", body.Size)
+		}
+
+		event.Msg("the registry answered 200 with what is not this node's world; " +
+			"serving the node as last seen and asking again")
+	}
+
 	// A World that was believed and could not be checked is still
 	// believed, and is checked again when it has aged as far again.
 	if !e.owes() {
@@ -759,21 +1264,29 @@ func (s *worldStore) failed(
 			Msg("registry world read failed; serving the node as last seen and asking again")
 	}
 
-	e.next = now.Add(retryDelay(e.attempts, e.closed))
+	if e.closed {
+		e.shutTries++
+		e.next = now.Add(min(worldRetryClosed<<min(e.shutTries, 5), worldRetryClosedMax))
+	} else {
+		e.next = now.Add(retryDelay(e.attempts))
+	}
 
 	if s.grace <= 0 || !e.named || e.world == nil || e.none != nil {
 		return nil
 	}
 
-	counts := result == readRefused || (result == readFaulted && s.feedUp && s.gives)
 	if !counts {
-		e.counted = time.Time{}
+		// A registry that is away pauses the node's count. A fault that
+		// was not counted leaves it as it is.
+		if result == readUnreached {
+			e.counted = time.Time{}
+		}
 
 		return nil
 	}
 
 	if !e.counted.IsZero() {
-		e.refused += now.Sub(e.counted)
+		e.refused += min(now.Sub(e.counted), worldRefusalGap)
 	}
 
 	e.counted = now
@@ -782,55 +1295,47 @@ func (s *worldStore) failed(
 		return nil
 	}
 
-	if e.refused < s.grace {
+	refused := s.refusedFor(e)
+
+	if e.began.IsZero() {
+		e.began = now.Add(-refused)
+
+		s.touch()
+	}
+
+	if refused < s.grace {
 		// Ask again as the grace ends rather than a backoff later, so
 		// the close is not late by whatever the backoff had reached.
-		if end := now.Add(s.grace - e.refused); end.Before(e.next) {
+		if end := now.Add(s.grace - refused); end.Before(e.next) {
 			e.next = end
 		}
 
 		return nil
 	}
 
-	e.closed = true
-	e.closedAt = now
-	e.next = now.Add(worldRetryClosed)
-
-	log.Warn().
-		Err(err).
-		Uint64("node.id", nodeID.Uint64()).
-		Int64("world.revision.wanted", e.wanted).
-		Dur("refused.for", e.refused).
-		Dur("unread.for", now.Sub(e.since)).
-		Msg("the registry has refused a changed world past the grace; " +
-			"the node is closed until it is read")
+	s.shut(nodeID, e, now, err)
 
 	return []types.NodeID{nodeID}
 }
 
 // retryDelay is how long after its n-th failure a node is asked about again.
-func retryDelay(attempts int, closed bool) time.Duration {
-	limit := worldRetryMax
-	if closed {
-		limit = worldRetryClosed
-	}
-
+func retryDelay(attempts int) time.Duration {
 	delay := worldRetryFirst
 	for range attempts - 1 {
 		delay *= 2
-		if delay >= limit {
+		if delay >= worldRetryMax {
 			break
 		}
 	}
 
-	return min(delay, limit)
+	return min(delay, worldRetryMax)
 }
 
 // noteAudit notes a difference a check found in a World the head believed: one
 // the stream had not named. It is not yet called missed — the event may be a
 // moment behind the document. See [worldStore.missed].
 func (s *worldStore) noteAudit(e *worldEntry, reason string, differs bool, from int64, now time.Time) {
-	if !differs || e.owes() || !s.feedUp || (reason != readAudit && reason != readProbe) {
+	if !differs || e.owes() || !s.feedUp || reason != readAudit {
 		return
 	}
 
@@ -979,9 +1484,12 @@ func (s *worldStore) changed(nodeID types.NodeID, revision int64) {
 
 	s.seq++
 
+	// A node named again keeps the place it has in the queue, and the
+	// refusal counted against it.
 	if !e.named {
 		e.named = true
 		e.since = s.now()
+		e.base = s.refusedSoFar(e.since)
 	}
 
 	e.namedAt = s.seq
@@ -996,10 +1504,13 @@ func (s *worldStore) changed(nodeID types.NodeID, revision int64) {
 
 	// A node already failing stays with its paced retries: an event is a
 	// first read, and a stream of them must not become a stream of reads
-	// of a node the registry is refusing.
-	if e.flight == nil && e.attempts == 0 {
+	// of a node the registry is refusing. A first read the budget has
+	// nothing for is made from the queue, in its turn.
+	if e.flight == nil && e.attempts == 0 && !e.closed && s.spend(s.now(), true) {
 		s.fly(nodeID, readChange)
 	}
+
+	s.touch()
 }
 
 // seed holds a World the head was GIVEN rather than read: the registration
@@ -1009,10 +1520,32 @@ func (s *worldStore) seed(nodeID types.NodeID, world *registry.World) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if world == nil || world.HeadNodeID != registry.NodeID(nodeID.Uint64()) {
+		log.Error().
+			Uint64("node.id", nodeID.Uint64()).
+			Msg("the registry answered a registration with what is not this node's world; it is not held")
+
+		return
+	}
+
 	e := s.entries[nodeID]
 	if e == nil {
 		e = &worldEntry{}
 		s.entries[nodeID] = e
+	}
+
+	// What the stream named is still owed. A World handed over at a lower
+	// revision than the one being waited for is not what the event
+	// announced, and taking it would also take the mark off: the node is
+	// left as it is held, and as it is owed.
+	if e.named && e.wanted > world.Revision {
+		log.Info().
+			Uint64("node.id", nodeID.Uint64()).
+			Int64("world.revision", world.Revision).
+			Int64("world.revision.wanted", e.wanted).
+			Msg("the registry answered a registration with an older world than the change stream named; waiting for the read")
+
+		return
 	}
 
 	s.seq++
@@ -1021,7 +1554,9 @@ func (s *worldStore) seed(nodeID types.NodeID, world *registry.World) {
 	e.none = nil
 	e.err = nil
 	e.asked = s.now()
+	e.placed = s.seq
 	s.clear(e, &worldFlight{seq: s.seq}, world.Revision)
+	s.touch()
 }
 
 // forget drops everything held about a node the head has deleted. A read of
@@ -1031,6 +1566,27 @@ func (s *worldStore) forget(nodeID types.NodeID) {
 	defer s.mu.Unlock()
 
 	delete(s.entries, nodeID)
+	s.touch()
+}
+
+// keep drops what is held about every node that is not one of these and that
+// the head holds no World for. The stream can name an id this head has no
+// node for, and the registry's answer about it ("unknown", "removed") is kept
+// like any other; without this, such entries are kept for ever.
+func (s *worldStore) keep(nodes []types.NodeID) {
+	known := make(map[types.NodeID]bool, len(nodes))
+	for _, nodeID := range nodes {
+		known[nodeID] = true
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for nodeID, e := range s.entries {
+		if !known[nodeID] && e.world == nil && e.flight == nil {
+			delete(s.entries, nodeID)
+		}
+	}
 }
 
 // sweep marks every node held, and every node named, as owing a read: the
@@ -1092,13 +1648,18 @@ func (s *worldStore) feedConnected(connected bool) {
 	}
 
 	s.feedUp = connected
+
+	// What the stream said on an earlier connection says nothing about
+	// the registry now, and a stream that has only connected has said
+	// nothing yet: a line has to arrive on this one.
+	s.line = false
+
 	if !connected {
 		return
 	}
 
 	now := s.now()
 
-	s.gives = false
 	s.feedAt = now
 
 	for _, e := range s.entries {
@@ -1108,14 +1669,28 @@ func (s *worldStore) feedConnected(connected bool) {
 	}
 }
 
-// snapshot is what the runner persists: every World held, and the revision
-// wanted for every node the stream has named and the head has not read.
-func (s *worldStore) snapshot() (map[types.NodeID]*registry.World, map[types.NodeID]int64) {
+// WorldMarks is what the head knows about the nodes whose Worlds are not
+// current, as it is written to the disk beside the Worlds themselves.
+type WorldMarks struct {
+	// Changed is every node the stream has named and the head has not
+	// read, with the revision the stream named, zero where it named none.
+	Changed map[types.NodeID]int64
+
+	// Refused is, for the nodes among Changed that the registry has been
+	// refusing, the wall time the refusal began.
+	Refused map[types.NodeID]time.Time
+
+	// Closed is the nodes among Changed whose grace has run out.
+	Closed []types.NodeID
+}
+
+// snapshot is what the runner persists: every World held, and the marks.
+func (s *worldStore) snapshot() (map[types.NodeID]*registry.World, WorldMarks) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	worlds := make(map[types.NodeID]*registry.World, len(s.entries))
-	changed := map[types.NodeID]int64{}
+	marks := WorldMarks{Changed: map[types.NodeID]int64{}, Refused: map[types.NodeID]time.Time{}}
 
 	for nodeID, e := range s.entries {
 		// A World the registry has since said is not there is not
@@ -1124,19 +1699,35 @@ func (s *worldStore) snapshot() (map[types.NodeID]*registry.World, map[types.Nod
 			worlds[nodeID] = e.world
 		}
 
-		if e.named {
-			changed[nodeID] = e.wanted
+		if !e.named {
+			continue
+		}
+
+		marks.Changed[nodeID] = e.wanted
+
+		if !e.began.IsZero() {
+			marks.Refused[nodeID] = e.began
+		}
+
+		if e.closed {
+			marks.Closed = append(marks.Closed, nodeID)
 		}
 	}
 
-	return worlds, changed
+	slices.Sort(marks.Closed)
+
+	return worlds, marks
 }
 
 // load seeds the store from disk at boot. Every document is UNVERIFIED: the
 // head has not spoken to the registry on this run, so each is read before it
 // is served and stands as it is only if that read fails. A node the last run
 // knew to be changed and unread is named again, so the grace applies to it.
-func (s *worldStore) load(worlds map[types.NodeID]*registry.World, changed map[types.NodeID]int64) {
+//
+// The grace does not start again: see [worldStore.failed]. A node the
+// registry was refusing has been refused, as far as this head can tell, since
+// the wall time written down, and one the last run had closed is closed still.
+func (s *worldStore) load(worlds map[types.NodeID]*registry.World, marks WorldMarks) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -1152,7 +1743,7 @@ func (s *worldStore) load(worlds map[types.NodeID]*registry.World, changed map[t
 
 	now := s.now()
 
-	for nodeID, revision := range changed {
+	for nodeID, revision := range marks.Changed {
 		e := s.entries[nodeID]
 		if e == nil {
 			e = &worldEntry{}
@@ -1163,6 +1754,67 @@ func (s *worldStore) load(worlds map[types.NodeID]*registry.World, changed map[t
 		e.namedAt = s.seq
 		e.wanted = revision
 		e.since = now
+		e.base = s.refusedTotal
+	}
+
+	// A head whose grace is set to never close closes nothing, and a node
+	// with no World written beside it has nothing to be closed from.
+	if s.grace <= 0 {
+		return
+	}
+
+	shut := func(nodeID types.NodeID, began time.Time) {
+		e := s.entries[nodeID]
+		if e == nil || e.world == nil {
+			return
+		}
+
+		if !e.named {
+			e.named = true
+			e.namedAt = s.seq
+			e.since = now
+			e.base = s.refusedTotal
+		}
+
+		e.began = began
+		e.refused = max(now.Sub(began), s.grace)
+		e.closed = true
+		e.closedAt = now
+		e.next = now
+
+		log.Warn().
+			Uint64("node.id", nodeID.Uint64()).
+			Int64("world.revision.wanted", e.wanted).
+			Dur("refused.for", now.Sub(began)).
+			Msg("the registry was refusing a changed world past the grace when this head last ran; " +
+				"the node is closed until it is read")
+	}
+
+	for nodeID, began := range marks.Refused {
+		e := s.entries[nodeID]
+		if e == nil || !e.named || began.IsZero() {
+			continue
+		}
+
+		if refused := now.Sub(began); refused < s.grace {
+			e.began = began
+			e.refused = max(refused, 0)
+
+			continue
+		}
+
+		shut(nodeID, began)
+	}
+
+	for _, nodeID := range marks.Closed {
+		if e := s.entries[nodeID]; e != nil && !e.closed {
+			began := e.began
+			if began.IsZero() {
+				began = now.Add(-s.grace)
+			}
+
+			shut(nodeID, began)
+		}
 	}
 }
 
@@ -1182,25 +1834,47 @@ func (c *candidate) offer(e *worldEntry, id types.NodeID, at time.Time) {
 	}
 }
 
-// pump starts at most one paced read, and never sooner than [worldReadPace]
-// after the last. It is every read that is not a first one: in the order a
-// named node whose retry is due, the probe, a node never verified, and a World
-// old enough to check.
+// queue is the longest-waiting node of each kind the queue is read from: a
+// closed node whose retry is due; a node a device is waiting on; a node the
+// stream named; a node never verified; a node the registry said it has no
+// World for, though the head holds one; a World of an age to check again.
+type queue struct {
+	shut, waited, named, owed, none, old candidate
+}
+
+// pump starts at most one read from the queue, never sooner than a pace after
+// the last, and only when the budget has one. It is every read that is not a
+// first one made at once: retries, the sweep, the checks of a World
+// grown old, and the first reads the budget had nothing for when they were
+// asked. It also closes the nodes whose grace the registry's refusals have
+// run out; see [worldStore.failed].
 func (s *worldStore) pump() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	closed := s.step()
+	wake, stopped := s.wake, s.stopped
+	s.mu.Unlock()
 
+	if len(closed) > 0 && wake != nil && !stopped {
+		wake(closed)
+	}
+}
+
+// step is [worldStore.pump] with the lock held. It answers the nodes it
+// closed, whose maps have to be built again.
+func (s *worldStore) step() []types.NodeID {
 	now := s.now()
 
-	named, owed, old, held := s.survey(now)
+	q, closed := s.survey(now)
+
+	nodeID, reason := s.pick(q)
+	s.waiting = reason != ""
 
 	if !s.paced.IsZero() && now.Sub(s.paced) < s.pace {
-		return
+		return closed
 	}
 
-	nodeID, reason := s.pick(named, owed, old, held, now)
-	if reason == "" {
-		return
+	if reason == "" || !s.spend(now, false) {
+		return closed
 	}
 
 	// Keep the phase of a steady run, so a late tick does not make the
@@ -1212,27 +1886,47 @@ func (s *worldStore) pump() {
 		s.paced = s.paced.Add(s.pace)
 	}
 
+	s.turn++
 	s.fly(nodeID, reason)
+
+	return closed
 }
 
 // survey walks every entry once: it sets the gauges, reports a missed event
-// that has waited long enough, and answers the longest-waiting candidate for
-// each kind of paced read. named is a node the stream named whose retry is
-// due; owed a node never verified whose turn has come; old a World of an age
-// to check again; held any World at all, which is what the probe asks for.
-// Called with the lock held.
-func (s *worldStore) survey(now time.Time) (candidate, candidate, candidate, candidate) {
+// that has waited long enough, closes a named node the registry's refusals
+// have run the grace out for, and answers the longest-waiting candidate for
+// each kind of read the queue makes, with the nodes it closed. Called with the
+// lock held.
+func (s *worldStore) survey(now time.Time) (queue, []types.NodeID) {
 	age := s.ttl
 	if s.feedUp {
 		age = s.audit
 	}
 
 	var (
-		named, owed, old, held candidate
-		unread, closed         float64
+		q              queue
+		shut           []types.NodeID
+		unread, closed float64
 	)
 
 	for nodeID, e := range s.entries {
+		// The registry refusing the head's reads counts against a node
+		// that is named and unread whether or not it was the one asked
+		// about. This is where a node nobody has got round to asking
+		// about is closed.
+		if s.grace > 0 && e.named && !e.closed && e.world != nil && e.none == nil {
+			switch refused := s.refusedFor(e); {
+			case refused >= s.grace:
+				s.shut(nodeID, e, now, e.err)
+
+				shut = append(shut, nodeID)
+			case refused > 0 && e.began.IsZero():
+				e.began = now.Add(-refused)
+
+				s.touch()
+			}
+		}
+
 		if e.named {
 			unread++
 		}
@@ -1247,22 +1941,38 @@ func (s *worldStore) survey(now time.Time) (candidate, candidate, candidate, can
 			continue
 		}
 
+		due := !e.next.After(now)
+
 		switch {
+		case e.closed:
+			if due {
+				q.shut.offer(e, nodeID, e.next)
+			}
+		case !e.demanded.IsZero():
+			if due {
+				q.waited.offer(e, nodeID, e.demanded)
+			}
 		case e.named:
-			if !e.next.After(now) {
-				named.offer(e, nodeID, e.next)
+			// A node not yet asked about has waited since it was
+			// named; one that failed, since its retry fell due.
+			switch {
+			case !due:
+			case e.attempts == 0:
+				q.named.offer(e, nodeID, e.since)
+			default:
+				q.named.offer(e, nodeID, e.next)
 			}
 		case e.owes():
-			if !e.next.After(now) {
-				owed.offer(e, nodeID, e.next)
+			if due {
+				q.owed.offer(e, nodeID, e.next)
+			}
+		case e.unanswered() && e.world != nil:
+			if !now.Before(e.askAt) {
+				q.none.offer(e, nodeID, e.askAt)
 			}
 		default:
 			if age > 0 && now.Sub(e.asked) >= age {
-				old.offer(e, nodeID, e.asked)
-			}
-
-			if e.world != nil && e.none == nil {
-				held.offer(e, nodeID, e.asked)
+				q.old.offer(e, nodeID, e.asked)
 			}
 		}
 	}
@@ -1270,30 +1980,69 @@ func (s *worldStore) survey(now time.Time) (candidate, candidate, candidate, can
 	registryWorldsUnread.Set(unread)
 	registryWorldsClosed.Set(closed)
 
-	return named, owed, old, held
+	return q, shut
 }
 
-// pick answers which node the next paced read is of and why, and an empty
-// reason when there is none to make. Called with the lock held.
-func (s *worldStore) pick(named, owed, old, held candidate, now time.Time) (types.NodeID, string) {
-	switch {
-	case named.e != nil:
-		return named.id, readRetry
-	case held.e != nil && s.feedUp && !s.gives && now.Sub(s.probed) >= worldProbeEvery:
-		s.probed = now
-
-		return held.id, readProbe
-	case owed.e != nil && owed.e.attempts > 0:
-		return owed.id, readRetry
-	case owed.e != nil:
-		return owed.id, readSweep
-	case old.e != nil && s.feedUp:
-		return old.id, readAudit
-	case old.e != nil:
-		return old.id, readTTL
-	default:
-		return 0, ""
+// pick answers which node the next read from the queue is of and why, and an
+// empty reason when there is none to make. Called with the lock held.
+//
+// # Who is read next
+//
+// Two kinds of node have a reason to go first, and neither may have the whole
+// queue. A closed node is a device cut off, so it is not left behind a long
+// queue. A node a device is waiting on is a device with no map. But which
+// nodes those are is not the head's to say — a registry that goes on refusing
+// keeps nodes closed, and a device asks as often as it likes — and a queue
+// that served only them would never ask about the node the stream named a
+// moment ago, which is the one whose access may have been withdrawn.
+//
+// So the reads are shared by turns. Every other read goes to those two kinds
+// first, turn about between them, and the rest go to everything else first:
+// a node the stream named, a node never verified, a node the registry said it
+// has no World for, a World grown old, each the longest-waiting of its kind. A
+// turn nobody of its kind wants goes to the others.
+func (s *worldStore) pick(q queue) (types.NodeID, string) {
+	first := func() (types.NodeID, string) {
+		switch {
+		case q.shut.e != nil && (q.waited.e == nil || s.turn%4 < 2):
+			return q.shut.id, readRetry
+		case q.waited.e != nil:
+			return q.waited.id, readDemand
+		default:
+			return 0, ""
+		}
 	}
+
+	rest := func() (types.NodeID, string) {
+		switch {
+		case q.named.e != nil && q.named.e.attempts == 0:
+			return q.named.id, readChange
+		case q.named.e != nil:
+			return q.named.id, readRetry
+		case q.owed.e != nil && q.owed.e.attempts > 0:
+			return q.owed.id, readRetry
+		case q.owed.e != nil:
+			return q.owed.id, readSweep
+		case q.none.e != nil:
+			return q.none.id, readRetry
+		case q.old.e != nil && s.feedUp:
+			return q.old.id, readAudit
+		case q.old.e != nil:
+			return q.old.id, readTTL
+		default:
+			return 0, ""
+		}
+	}
+
+	if s.turn%2 == 1 {
+		first, rest = rest, first
+	}
+
+	if nodeID, reason := first(); reason != "" {
+		return nodeID, reason
+	}
+
+	return rest()
 }
 
 // run pumps until done is closed.

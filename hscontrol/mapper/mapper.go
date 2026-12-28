@@ -96,6 +96,11 @@ func newMapper(
 		m.worlds = newWorldStore(registry.New(cfg.RegistryURL, cfg.RegistryBearer))
 		m.worlds.grace = cfg.RegistryRefusedWorldGrace
 		m.worlds.audit = cfg.RegistryAuditInterval
+
+		// A Config built by hand, as tests build one, keeps the defaults.
+		if cfg.RegistryReadBurst > 0 && cfg.RegistryReadRate > 0 {
+			m.worlds.budget(cfg.RegistryReadBurst, cfg.RegistryReadRate)
+		}
 	}
 
 	return m

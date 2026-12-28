@@ -1,6 +1,7 @@
 package mapper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -84,6 +85,43 @@ func (b *Batcher) SeedWorld(nodeID types.NodeID, world *registry.World) {
 	b.mapper.worlds.seed(nodeID, world)
 }
 
+// FeedLine is told of every line the registry's change stream delivers,
+// keepalives included. It is what says the registry is there when a read is
+// answered by something that may not be the registry.
+func (b *Batcher) FeedLine() {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.streamLine()
+}
+
+// registryCallWait is how long a call to the registry that is not a read of a
+// World waits for the head's own budget before it is given up as the registry
+// being busy. It is the bound the calls themselves have, because the callers
+// hold a database transaction open across both.
+const registryCallWait = 5 * time.Second
+
+// AdmitRegistryCall is called before a registration, a key rotation or the
+// change stream's request is sent to the registry. It waits until the head's
+// budget of calls has room, ahead of the reads of Worlds, and answers
+// [registry.ErrBusy] if that takes longer than [registryCallWait].
+func (b *Batcher) AdmitRegistryCall(ctx context.Context) error {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, registryCallWait)
+	defer cancel()
+
+	err := b.mapper.worlds.admit(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", registry.ErrBusy, err)
+	}
+
+	return nil
+}
+
 // IsComputer says whether a node's World says it is a computer's own. It reads
 // the World as a peer's is read, from what is held, and answers false when
 // there is none.
@@ -144,27 +182,47 @@ func (b *Batcher) OnWorldRemoved(remove func(types.NodeID)) {
 	b.mapper.worlds.removed = remove
 }
 
-// SnapshotWorlds is the held World per node, and the revision wanted for every
-// node the stream has named and the head has not read, for the runner to
-// persist to disk. Nil when this head has no registry.
-func (b *Batcher) SnapshotWorlds() (map[types.NodeID]*registry.World, map[types.NodeID]int64) {
+// SnapshotWorlds is the held World per node, and what the head knows about
+// the nodes whose Worlds are not current, for the runner to persist to disk.
+// Nil when this head has no registry.
+func (b *Batcher) SnapshotWorlds() (map[types.NodeID]*registry.World, WorldMarks) {
 	if b.mapper == nil || b.mapper.worlds == nil {
-		return nil, nil
+		return nil, WorldMarks{}
 	}
 
 	return b.mapper.worlds.snapshot()
+}
+
+// WorldsUnsaved is signalled when what SnapshotWorlds answers has changed: a
+// read landed, a node was closed. Nil when this head has no registry.
+func (b *Batcher) WorldsUnsaved() <-chan struct{} {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return nil
+	}
+
+	return b.mapper.worlds.unsaved
+}
+
+// KeepWorlds drops what is held about every node that is not one of these and
+// that the head holds no World for.
+func (b *Batcher) KeepWorlds(nodes []types.NodeID) {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.keep(nodes)
 }
 
 // LoadWorlds seeds the store from disk at boot. What is loaded is UNVERIFIED:
 // it is read again before it is served, and stands as it is only if that read
 // fails — which is the fail-static behaviour a head that boots to an
 // unreachable Gentility is meant to have.
-func (b *Batcher) LoadWorlds(worlds map[types.NodeID]*registry.World, changed map[types.NodeID]int64) {
+func (b *Batcher) LoadWorlds(worlds map[types.NodeID]*registry.World, marks WorldMarks) {
 	if b.mapper == nil || b.mapper.worlds == nil {
 		return
 	}
 
-	b.mapper.worlds.load(worlds, changed)
+	b.mapper.worlds.load(worlds, marks)
 }
 
 // NewBatcherAndMapper creates a new [Batcher] with its [mapper].

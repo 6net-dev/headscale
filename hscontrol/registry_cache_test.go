@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/juanfont/headscale/hscontrol/mapper"
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
@@ -147,7 +149,7 @@ func TestRegistryCacheReportsUnreadableContents(t *testing.T) {
 func TestRegistryCacheKeysAreHeadNodeIDs(t *testing.T) {
 	cache := registryCacheOf(
 		map[types.NodeID]*registry.World{types.NodeID(3): cachedWorld("3")},
-		map[types.NodeID]int64{types.NodeID(3): 8},
+		mapper.WorldMarks{Changed: map[types.NodeID]int64{types.NodeID(3): 8}},
 		nil,
 	)
 
@@ -166,6 +168,9 @@ func TestRegistryCacheKeysAreHeadNodeIDs(t *testing.T) {
 // with it loads in a head that does not know the field, which ignores it and
 // keeps the cursor and every World. Both read every World again before serving
 // it, so neither needs more.
+//
+// `closed` is the same: absent from an older file, which loads as nothing
+// closed, and ignored by an older head.
 func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cache.json")
 
@@ -179,15 +184,30 @@ func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 	assert.Equal(t, int64(41), *loaded.Cursor)
 	assert.Len(t, loaded.worldsByNodeID(), 1)
 	assert.Empty(t, loaded.changedByNodeID())
+	assert.Empty(t, loaded.marks().Closed)
+	assert.Empty(t, loaded.marks().Refused)
 
 	// What this head writes, read as the head before it reads a cache: the
 	// same three fields, and nothing else.
 	cursor := int64(42)
+	began := time.Date(2026, 12, 29, 1, 2, 3, 0, time.UTC)
 	require.NoError(t, saveRegistryCache(path, registryCacheOf(
-		map[types.NodeID]*registry.World{3: cachedWorld("3"), 4: cachedWorld("4")},
-		map[types.NodeID]int64{4: 9},
+		map[types.NodeID]*registry.World{3: cachedWorld("3"), 4: cachedWorld("4"), 5: cachedWorld("5")},
+		mapper.WorldMarks{
+			Changed: map[types.NodeID]int64{4: 9, 5: 2},
+			Refused: map[types.NodeID]time.Time{4: began, 5: began.Add(20 * time.Second)},
+			Closed:  []types.NodeID{4},
+		},
 		&cursor,
 	)))
+
+	loaded, err = loadRegistryCache(path)
+	require.NoError(t, err)
+	assert.Equal(t, mapper.WorldMarks{
+		Changed: map[types.NodeID]int64{4: 9, 5: 2},
+		Refused: map[types.NodeID]time.Time{4: began, 5: began.Add(20 * time.Second)},
+		Closed:  []types.NodeID{4},
+	}, loaded.marks())
 
 	blob, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -200,15 +220,35 @@ func TestRegistryCacheIsReadAcrossTheChangedField(t *testing.T) {
 	require.NoError(t, json.Unmarshal(blob, &older))
 	require.NotNil(t, older.Cursor)
 	assert.Equal(t, int64(42), *older.Cursor)
-	assert.Equal(t, map[string]*registry.World{"3": cachedWorld("3"), "4": cachedWorld("4")}, older.Worlds,
-		"the changed node's last World is still in the file for it")
+	assert.Equal(t,
+		map[string]*registry.World{"3": cachedWorld("3"), "4": cachedWorld("4"), "5": cachedWorld("5")},
+		older.Worlds, "the changed node's last World is still in the file for it")
 
-	// A file with nothing named does not carry the field at all.
-	require.NoError(t, saveRegistryCache(path, registryCacheOf(nil, nil, &cursor)))
+	// And as the head that knew `changed` and neither of the others reads it.
+	var between struct {
+		Cursor  *int64           `json:"cursor"`
+		Changed map[string]int64 `json:"changed"`
+	}
+	require.NoError(t, json.Unmarshal(blob, &between))
+	assert.Equal(t, map[string]int64{"4": 9, "5": 2}, between.Changed)
+
+	// A file with nothing named, refused or closed carries none of the
+	// fields at all.
+	require.NoError(t, saveRegistryCache(path, registryCacheOf(nil, mapper.WorldMarks{}, &cursor)))
 
 	blob, err = os.ReadFile(path)
 	require.NoError(t, err)
 	assert.NotContains(t, string(blob), "changed")
+	assert.NotContains(t, string(blob), "refused_since")
+	assert.NotContains(t, string(blob), "closed")
+
+	// An id that is not one is dropped, and the rest are kept.
+	marks := registryCache{
+		Closed:       []string{"four", "4"},
+		RefusedSince: map[string]time.Time{"five": began, "5": began},
+	}.marks()
+	assert.Equal(t, []types.NodeID{4}, marks.Closed)
+	assert.Equal(t, map[types.NodeID]time.Time{5: began}, marks.Refused)
 }
 
 // An id the file carries that is not a head node id is dropped rather than

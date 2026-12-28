@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
+	"github.com/juanfont/headscale/hscontrol/mapper"
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/rs/zerolog/log"
@@ -51,12 +53,26 @@ type registryCache struct {
 	// Absent from a file an older head wrote, and ignored by one: both
 	// read every World again before serving it, which is all either needs.
 	Changed map[string]int64 `json:"changed,omitempty"`
+
+	// RefusedSince is, for the nodes among Changed that the registry was
+	// refusing to give, the wall time the refusal began. Closed is the
+	// nodes among them the grace had run out for: each was being served
+	// its own addresses and nothing else.
+	//
+	// A head that starts on this file does not start the grace again: a
+	// node in Closed is served closed until it has been read, and one in
+	// RefusedSince is taken to have been refused since then, so it has
+	// what was left of the grace or none of it. Both are absent when no
+	// node is refused, and from a file an older head wrote; an older head
+	// ignores them, and reads every World before serving it.
+	RefusedSince map[string]time.Time `json:"refused_since,omitempty"`
+	Closed       []string             `json:"closed,omitempty"`
 }
 
 // registryCacheOf is the cache as it stands, ready to be written.
 func registryCacheOf(
 	worlds map[types.NodeID]*registry.World,
-	changed map[types.NodeID]int64,
+	marks mapper.WorldMarks,
 	cursor *int64,
 ) registryCache {
 	out := registryCache{Cursor: cursor, Worlds: make(map[string]*registry.World, len(worlds))}
@@ -64,11 +80,22 @@ func registryCacheOf(
 		out.Worlds[registry.NodeID(nodeID.Uint64())] = world
 	}
 
-	if len(changed) > 0 {
-		out.Changed = make(map[string]int64, len(changed))
-		for nodeID, revision := range changed {
+	if len(marks.Changed) > 0 {
+		out.Changed = make(map[string]int64, len(marks.Changed))
+		for nodeID, revision := range marks.Changed {
 			out.Changed[registry.NodeID(nodeID.Uint64())] = revision
 		}
+	}
+
+	if len(marks.Refused) > 0 {
+		out.RefusedSince = make(map[string]time.Time, len(marks.Refused))
+		for nodeID, began := range marks.Refused {
+			out.RefusedSince[registry.NodeID(nodeID.Uint64())] = began.UTC()
+		}
+	}
+
+	for _, nodeID := range marks.Closed {
+		out.Closed = append(out.Closed, registry.NodeID(nodeID.Uint64()))
 	}
 
 	return out
@@ -115,6 +142,41 @@ func (c registryCache) changedByNodeID() map[types.NodeID]int64 {
 	}
 
 	return changed
+}
+
+// marks is what the last run knew about the nodes whose Worlds were not
+// current. An unreadable key is dropped, as above: a node dropped from the
+// refused or the closed is named still if Changed has it, and its grace runs
+// again.
+func (c registryCache) marks() mapper.WorldMarks {
+	marks := mapper.WorldMarks{
+		Changed: c.changedByNodeID(),
+		Refused: make(map[types.NodeID]time.Time, len(c.RefusedSince)),
+	}
+
+	for key, began := range c.RefusedSince {
+		id, err := strconv.ParseUint(key, 10, 64)
+		if err != nil {
+			log.Warn().Str("head.node.id", key).Msg("registry cache carried an unreadable node id")
+
+			continue
+		}
+
+		marks.Refused[types.NodeID(id)] = began
+	}
+
+	for _, key := range c.Closed {
+		id, err := strconv.ParseUint(key, 10, 64)
+		if err != nil {
+			log.Warn().Str("head.node.id", key).Msg("registry cache carried an unreadable node id")
+
+			continue
+		}
+
+		marks.Closed = append(marks.Closed, types.NodeID(id))
+	}
+
+	return marks
 }
 
 // loadRegistryCache reads the cache from disk. An absent file is an empty

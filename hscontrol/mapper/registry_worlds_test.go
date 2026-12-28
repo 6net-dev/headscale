@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -38,9 +39,27 @@ type bench struct {
 	s     *worldStore
 	tick  *clock
 
+	// beat is how often the change stream says something, on the bench's
+	// clock, and zero for a stream that says nothing.
+	beat    time.Duration
+	sinceIt time.Duration
+
 	mu    sync.Mutex
 	woken []types.NodeID
 	gone  []types.NodeID
+}
+
+// keepalive is what the registry's stream says when it has nothing to say.
+const keepalive = 15 * time.Second
+
+// speaking has the change stream deliver a line every `every` of the bench's
+// clock from here on: a heartbeat every [keepalive], or events one after
+// another.
+func (b *bench) speaking(every time.Duration) *bench {
+	b.beat = every
+	b.sinceIt = 0
+
+	return b
 }
 
 func newBench(t *testing.T, worlds ...*registry.World) *bench {
@@ -99,6 +118,14 @@ func (b *bench) run(d time.Duration) {
 		b.s.pump()
 		b.s.reads.Wait()
 		b.tick.advance(step)
+
+		if b.beat > 0 {
+			if b.sinceIt += step; b.sinceIt >= b.beat {
+				b.sinceIt = 0
+
+				b.s.streamLine()
+			}
+		}
 	}
 }
 
@@ -258,8 +285,10 @@ func TestAnEventThatStepsBackIsRead(t *testing.T) {
 
 	t.Run("below what is held for a node the stream has not named", func(t *testing.T) {
 		for name, held := range map[string]func(b *bench, world *registry.World){
-			"read":         func(b *bench, world *registry.World) { b.s.seed(2, world) },
-			"off the disk": func(b *bench, world *registry.World) { b.s.load(map[types.NodeID]*registry.World{2: world}, nil) },
+			"read": func(b *bench, world *registry.World) { b.s.seed(2, world) },
+			"off the disk": func(b *bench, world *registry.World) {
+				b.s.load(map[types.NodeID]*registry.World{2: world}, WorldMarks{})
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				b := newBench(t, gatewayAndTwo()...)
@@ -502,8 +531,8 @@ func TestAHeadRefusedEverythingAsksEightTimesASecondAtMost(t *testing.T) {
 
 				b.hold()
 				b.s.feedConnected(true)
-				b.run(time.Second)
-				require.Equal(t, 1, b.store.totalCalls(), "the probe")
+				b.speaking(keepalive).run(time.Second)
+				require.Zero(t, b.store.totalCalls(), "nothing is asked of a registry that has said nothing")
 
 				b.store.failEvery(refusal)
 
@@ -513,8 +542,9 @@ func TestAHeadRefusedEverythingAsksEightTimesASecondAtMost(t *testing.T) {
 
 				b.s.reads.Wait()
 
-				first := b.store.totalCalls() - 1
-				assert.Equal(t, nodes, first, "one read for each event")
+				first := b.store.totalCalls()
+				assert.Equal(t, min(nodes, types.DefaultRegistryReadBurst), first,
+					"one read for each event, as far as the budget goes")
 				assert.LessOrEqual(t, b.store.peakInFlight(), worldReaders)
 
 				before := b.store.totalCalls()
@@ -553,7 +583,7 @@ func TestARestartedHeadRefusedEverythingAsksEightTimesASecondAtMost(t *testing.T
 	}
 
 	b.store.failEvery(errLimited)
-	b.s.load(disk, nil)
+	b.s.load(disk, WorldMarks{})
 
 	b.run(time.Minute)
 	assert.LessOrEqual(t, b.store.totalCalls(), ceiling)
@@ -585,12 +615,15 @@ func TestARestartedHeadRefusedEverythingAsksEightTimesASecondAtMost(t *testing.T
 // That node keeps its last World for the grace and is then closed: its own
 // addresses and names, no peers, no filters. No other node is touched. When
 // the read lands the node is opened again and woken.
+//
+// A fault is the same when the stream says something between one read and
+// the next, which is what tells the head that it is the registry failing.
 func TestARefusedChangeClosesThatNodeAfterTheGraceAndNoOther(t *testing.T) {
 	for name, refusal := range map[string]error{"refused": errLimited, "faulted": errFault} {
 		t.Run(name, func(t *testing.T) {
 			b := newBench(t, gatewayAndTwo()...).hold()
 			b.s.feedConnected(true)
-			b.run(time.Second) // the probe: the registry is giving Worlds
+			b.speaking(worldReadPace / 2).run(time.Second)
 
 			b.store.fail("2", refusal)
 			b.s.changed(2, 2)
@@ -634,26 +667,33 @@ func TestARefusedChangeClosesThatNodeAfterTheGraceAndNoOther(t *testing.T) {
 	}
 }
 
-// A closed node is asked about once a second for as long as it stays closed,
-// so it is open again within about a second of the registry giving its World.
-func TestAClosedNodeIsAskedAboutOnceASecond(t *testing.T) {
+// A closed node is asked about a second after it is closed, and then at twice
+// the wait each time it is refused again, up to thirty seconds: a registry that
+// goes on refusing is asked less and less about a node it will not give.
+func TestAClosedNodeIsAskedAboutLessOftenWhileItIsRefused(t *testing.T) {
 	b := newBench(t, gatewayAndTwo()...).hold()
 	b.s.feedConnected(true)
 	b.run(time.Second)
 
 	b.store.fail("2", errLimited)
 	b.s.changed(2, 2)
-	b.run(31 * time.Second)
+	b.run(30500 * time.Millisecond)
 	require.True(t, b.closed(2))
 
-	calls := b.store.callsFor("2")
+	// Closed at 30 s: asked at 1, 3, 7, 15, 31 and 61 seconds after.
+	for _, step := range []struct {
+		after time.Duration
+		calls int
+	}{{2 * time.Second, 1}, {2 * time.Second, 2}, {4 * time.Second, 3}, {8 * time.Second, 4}, {16 * time.Second, 5}, {30 * time.Second, 6}} {
+		calls := b.store.callsFor("2")
+		b.run(step.after)
+		assert.Equal(t, 1, b.store.callsFor("2")-calls, "the %d. retry", step.calls)
+	}
 
-	b.run(10 * time.Second)
-	assert.InDelta(t, 10, b.store.callsFor("2")-calls, 1)
 	require.True(t, b.closed(2))
 
 	b.store.give(at(b.store.worlds["2"], 2))
-	b.run(1100 * time.Millisecond)
+	b.run(30 * time.Second)
 
 	assert.False(t, b.closed(2))
 }
@@ -830,57 +870,92 @@ func TestTheGraceCountsOnlyWhileTheRegistryIsThere(t *testing.T) {
 	})
 }
 
-// A registry that is starting slowly accepts the stream and answers 503 to
-// every read. Nothing closes, for as long as that lasts: it has not yet given
-// one World, so it has not shown it is giving them. Once it gives one, a node
-// it goes on refusing is closed after the grace.
-func TestASlowStartingRegistryClosesNothingUntilItHasGivenAWorld(t *testing.T) {
+// The registry dies behind something that goes on answering: every read is a
+// 502, and the stream is still open because nothing has closed it. The head
+// cannot tell that from a registry that is failing except by the stream, which
+// has stopped speaking. One fault is counted, for the line the stream last
+// delivered, and no more: nothing closes, while the stream stays open and
+// after the watchdog has ended it.
+func TestARegistryThatDiedBehindSomethingThatAnswersClosesNothing(t *testing.T) {
 	b := newBench(t, gatewayAndTwo()...).hold()
-
-	b.store.failEvery(errFault)
 	b.s.feedConnected(true)
+	b.speaking(keepalive).run(20 * time.Second)
+
+	// The event is the last thing the stream says.
+	b.speaking(0)
+	b.s.streamLine()
+	b.store.failEvery(errFault)
 	b.s.changed(2, 2)
 
-	b.run(2 * time.Minute)
-	require.False(t, b.closed(2))
+	b.run(45 * time.Second)
+	assert.False(t, b.closed(2), "45 seconds of 502s and a silent stream")
 
-	probes := b.store.callsFor("1") + b.store.callsFor("3")
-	assert.InDelta(t, 24, probes, 1, "one probe every five seconds until a World is given")
+	// The watchdog ends the stream, and the reconnect is answered 502 too.
+	b.s.feedConnected(false)
+	b.run(10 * time.Minute)
 
-	// It finishes starting, except for node 2.
-	b.store.failEvery(nil)
-	b.store.fail("2", errFault)
+	assert.False(t, b.closed(2))
+	assert.Len(t, b.full(2, 1).Peers, 1, "served as last seen for as long as it lasts")
 
-	b.run(25 * time.Second)
-	require.False(t, b.closed(2), "the refusal is counted from the first World it gave")
+	b.s.mu.Lock()
+	defer b.s.mu.Unlock()
 
-	b.run(20 * time.Second)
-	assert.True(t, b.closed(2), "and thirty seconds of it close the node")
+	assert.LessOrEqual(t, b.s.refusedFor(b.s.entries[2]), worldRefusalGap, "one fault's worth was counted")
 }
 
-// The same on a later connection. A registry that gave Worlds before it was
-// restarted has to give one again before its faults count: what it did on the
-// last connection says nothing about whether it has finished starting on this
-// one.
-func TestARestartedRegistryHasToGiveAWorldAgainBeforeItsFaultsCount(t *testing.T) {
+// The registry is alive, its stream is open and heartbeating, and it answers
+// 500 to every read. That is the registry failing, and the node it will not
+// give is closed. With nothing on the stream but heartbeats one fault is
+// counted for each, so it takes three times as long as a registry that says
+// 429: the node is closed 90 seconds after it was named.
+func TestARegistryThatKeepsItsStreamAndFailsClosesTheNode(t *testing.T) {
 	b := newBench(t, gatewayAndTwo()...).hold()
-
 	b.s.feedConnected(true)
-	b.run(time.Second) // the probe: the registry is giving Worlds
+	b.speaking(keepalive).run(time.Second)
 
-	b.s.feedConnected(false)
 	b.store.failEvery(errFault)
-	b.s.feedConnected(true)
+	b.s.streamLine()
 	b.s.changed(2, 2)
 
-	b.run(2 * time.Minute)
-	require.False(t, b.closed(2), "nothing closes while it has given no World on this connection")
+	closedAfter := time.Duration(0)
+	for ; !b.closed(2) && closedAfter < 5*time.Minute; closedAfter += time.Second {
+		b.run(time.Second)
+	}
 
-	b.store.failEvery(nil)
+	t.Logf("a node the registry answers 500 about, with only heartbeats on the stream, is closed after %s", closedAfter)
+	assert.GreaterOrEqual(t, closedAfter, 85*time.Second)
+	assert.LessOrEqual(t, closedAfter, 95*time.Second)
+}
+
+// A stream that has only connected has said nothing yet. A fault counts once
+// a line has arrived on it, and not before.
+func TestAStreamThatHasOnlyConnectedHasSaidNothing(t *testing.T) {
+	b := newBench(t, gatewayAndTwo()...).hold()
+
+	refusing := func() bool {
+		b.s.mu.Lock()
+		defer b.s.mu.Unlock()
+
+		return b.s.refusing
+	}
+
 	b.store.fail("2", errFault)
-	b.run(45 * time.Second)
+	b.s.feedConnected(true)
+	b.s.changed(2, 2)
+	b.run(time.Second)
 
-	assert.True(t, b.closed(2), "and once it has, thirty seconds of refusing close the node")
+	require.GreaterOrEqual(t, b.store.callsFor("2"), 2)
+	assert.False(t, refusing(), "nothing has been said on the stream")
+
+	b.s.streamLine()
+	b.run(time.Second)
+
+	assert.True(t, refusing(), "the first fault after a line is counted")
+
+	b.s.mu.Lock()
+	defer b.s.mu.Unlock()
+
+	assert.False(t, b.s.line, "and the one line is spent")
 }
 
 // A status that is not an answer about the node never counts while the stream
@@ -897,8 +972,12 @@ func TestAFaultWithTheStreamDownAndATimeoutNeverClose(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			b := newBench(t, gatewayAndTwo()...).hold()
 			b.s.feedConnected(true)
-			b.run(time.Second)
+			b.speaking(worldReadPace / 2).run(time.Second)
 			b.s.feedConnected(tt.feed)
+
+			if !tt.feed {
+				b.speaking(0)
+			}
 
 			b.store.fail("2", tt.failure)
 			b.s.changed(2, 2)
@@ -928,7 +1007,7 @@ func TestAZeroGraceNeverCloses(t *testing.T) {
 func TestAnUnverifiedNodeIsNotClosed(t *testing.T) {
 	b := newBench(t, gatewayAndTwo()...)
 	b.store.failEvery(errLimited)
-	b.s.load(map[types.NodeID]*registry.World{2: b.store.worlds["2"]}, nil)
+	b.s.load(map[types.NodeID]*registry.World{2: b.store.worlds["2"]}, WorldMarks{})
 
 	b.run(10 * time.Minute)
 
@@ -983,8 +1062,15 @@ func TestADefiniteAnswerIsServedAtOnce(t *testing.T) {
 			assert.Equal(t, []string{reachedAddr + "/128"}, prefixes(t, resp.Node))
 			assert.Empty(t, b.gone)
 
-			b.run(30 * time.Second)
-			assert.Equal(t, 1, b.store.callsFor("2"), "and it is not asked about again for the asking")
+			// It was served a World before and is served nothing now,
+			// so it is asked about again: after five seconds, then
+			// ten, then twenty.
+			b.run(34 * time.Second)
+			assert.Equal(t, 3, b.store.callsFor("2"), "asked again at 5 and at 15 seconds")
+
+			b.run(2 * time.Second)
+			assert.Equal(t, 4, b.store.callsFor("2"), "and at 35")
+			assert.Empty(t, b.wakes(), "the same answer wakes nobody")
 
 			// A World rendered for it later arrives as an event.
 			b.wakes()
@@ -1035,10 +1121,15 @@ func TestANodeWithNoWorldYetIsAskedAboutAgainWhenItsMapIs(t *testing.T) {
 		require.ErrorIs(t, own(b), registry.ErrNotRendered)
 		assert.Equal(t, 2, b.store.callsFor("2"), "five seconds on, its own map does")
 
+		// Asked a second time and answered the same, the wait doubles.
+		b.tick.advance(9 * time.Second)
+		require.ErrorIs(t, own(b), registry.ErrNotRendered)
+		assert.Equal(t, 2, b.store.callsFor("2"), "nine seconds on it is not asked a third time")
+
 		// It is rendered, and no event says so.
 		b.wakes()
 		b.store.give(rendered)
-		b.tick.advance(5 * time.Second)
+		b.tick.advance(time.Second)
 
 		require.NoError(t, own(b))
 		assert.Equal(t, 3, b.store.callsFor("2"))
@@ -1064,7 +1155,9 @@ func TestANodeWithNoWorldYetIsAskedAboutAgainWhenItsMapIs(t *testing.T) {
 //
 // "none" is a definite answer and is served at once. "kept" is the last World,
 // which is what a refusal or a fault leaves a node with until the grace is up;
-// a registry that keeps answering that way for 31 seconds closes the node.
+// a registry that keeps answering that way for 31 seconds closes the node. The
+// stream here says something between one read and the next, so that a fault
+// is known to be the registry's.
 func TestWhatTheHeadServesForEachAnswerOfTheRegistry(t *testing.T) {
 	const (
 		kept     = "its last World"
@@ -1090,6 +1183,12 @@ func TestWhatTheHeadServesForEachAnswerOfTheRegistry(t *testing.T) {
 		{"500", 500, ``, kept, shut, false},
 		{"503", 503, ``, kept, shut, false},
 		{"401", 401, `{"error":"unauthorized"}`, kept, shut, false},
+		{"200 that is not a World", 200, `<html>ok</html>`, kept, shut, false},
+		{"200 that is an empty document", 200, `{}`, kept, shut, false},
+		{"200 that is null", 200, `null`, kept, shut, false},
+		{"200 that is a document of another kind", 200, `{"error":"unknown_node"}`, kept, shut, false},
+		{"200 with another node's World", 200, `{"renderer_version":1,"revision":2,"head_node_id":"1"}`, kept, shut, false},
+		{"200 larger than a document may be", 200, `{"pad":"` + strings.Repeat("a", 9<<20) + `"}`, kept, shut, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			b := newBench(t, gatewayAndTwo()...).hold()
@@ -1112,7 +1211,7 @@ func TestWhatTheHeadServesForEachAnswerOfTheRegistry(t *testing.T) {
 
 			b.s.source = registry.New(server.URL, "bearer")
 			b.s.feedConnected(true)
-			b.run(time.Second) // the probe: the registry is giving Worlds
+			b.speaking(worldReadPace / 2).run(time.Second)
 
 			answer.Store(true)
 			b.s.changed(2, 2)
@@ -1298,7 +1397,7 @@ func TestAWorldOffTheDiskIsReadBeforeItIsServed(t *testing.T) {
 
 	t.Run("the registry answers", func(t *testing.T) {
 		b := newBench(t, current)
-		b.s.load(map[types.NodeID]*registry.World{2: old}, nil)
+		b.s.load(map[types.NodeID]*registry.World{2: old}, WorldMarks{})
 
 		assert.Equal(t, "two.acme."+baseDomain+".", b.full(2).Node.Name)
 		assert.Equal(t, 1, b.store.callsFor("2"))
@@ -1307,7 +1406,7 @@ func TestAWorldOffTheDiskIsReadBeforeItIsServed(t *testing.T) {
 	t.Run("the registry is away", func(t *testing.T) {
 		b := newBench(t, current)
 		b.store.failEvery(errRegistryDown)
-		b.s.load(map[types.NodeID]*registry.World{2: old}, nil)
+		b.s.load(map[types.NodeID]*registry.World{2: old}, WorldMarks{})
 
 		for range 3 {
 			assert.Equal(t, "old-name.acme."+baseDomain+".", b.full(2).Node.Name)
@@ -1350,13 +1449,13 @@ func TestAChangedAndUnreadNodeIsStillNamedAfterARestart(t *testing.T) {
 	b.s.changed(2, 7)
 	b.s.reads.Wait()
 
-	worlds, changed := b.s.snapshot()
-	require.Equal(t, map[types.NodeID]int64{2: 7}, changed)
+	worlds, marks := b.s.snapshot()
+	require.Equal(t, map[types.NodeID]int64{2: 7}, marks.Changed)
 	require.Len(t, worlds, 3, "the last World of the changed node is still written down")
 
 	restarted := newBench(t, gatewayAndTwo()...)
 	restarted.store.fail("2", errLimited)
-	restarted.s.load(worlds, changed)
+	restarted.s.load(worlds, marks)
 
 	restarted.run(29 * time.Second)
 	assert.False(t, restarted.closed(2))
@@ -1369,8 +1468,8 @@ func TestAChangedAndUnreadNodeIsStillNamedAfterARestart(t *testing.T) {
 	restarted.run(2 * time.Second)
 	assert.False(t, restarted.closed(2))
 
-	_, changed = restarted.s.snapshot()
-	assert.Empty(t, changed)
+	_, marks = restarted.s.snapshot()
+	assert.Empty(t, marks.Changed)
 }
 
 // A World the registry has said is not there is not written to the disk: off
@@ -1382,9 +1481,9 @@ func TestAWorldTheRegistrySaysIsNotThereIsNotPersisted(t *testing.T) {
 	b.s.changed(2, 2)
 	b.s.reads.Wait()
 
-	worlds, changed := b.s.snapshot()
+	worlds, marks := b.s.snapshot()
 	assert.NotContains(t, worlds, types.NodeID(2))
-	assert.Empty(t, changed)
+	assert.Empty(t, marks.Changed)
 }
 
 // # With the stream down, and the audit
@@ -1421,11 +1520,8 @@ func TestWithTheStreamDownEveryWorldIsReadAgainAfterAMinute(t *testing.T) {
 func TestTheAuditFindsAChangeTheStreamNeverNamed(t *testing.T) {
 	b := newBench(t, gatewayAndTwo()...).hold()
 	b.s.feedConnected(true)
-	b.run(time.Second)
-	require.Equal(t, 1, b.store.totalCalls(), "the probe")
-
-	b.run(58 * time.Minute)
-	assert.Equal(t, 1, b.store.totalCalls(), "nothing is asked for an hour")
+	b.run(59 * time.Minute)
+	assert.Zero(t, b.store.totalCalls(), "nothing is asked for an hour")
 
 	missed := testutil.ToFloat64(registryMissedEvents)
 	logs := captureLogs(t)
@@ -1433,7 +1529,7 @@ func TestTheAuditFindsAChangeTheStreamNeverNamed(t *testing.T) {
 	b.store.give(at(b.store.worlds["2"], 2, func(w *registry.World) { w.Filters = nil }))
 	b.run(3 * time.Minute)
 
-	assert.Equal(t, 4, b.store.totalCalls(), "each of the three, once")
+	assert.Equal(t, 3, b.store.totalCalls(), "each of the three, once")
 	assert.Equal(t, []types.NodeID{2}, b.wakes())
 	assert.Empty(t, b.full(2, 1).Peers)
 
@@ -1472,11 +1568,11 @@ func TestBatcherExposesTheWorldStore(t *testing.T) {
 	})
 	b := &Batcher{mapper: newTestMapper(store)}
 
-	b.LoadWorlds(map[types.NodeID]*registry.World{1: store.worlds["1"]}, map[types.NodeID]int64{1: 4})
+	b.LoadWorlds(map[types.NodeID]*registry.World{1: store.worlds["1"]}, WorldMarks{Changed: map[types.NodeID]int64{1: 4}})
 
-	worlds, changed := b.SnapshotWorlds()
+	worlds, marks := b.SnapshotWorlds()
 	require.Len(t, worlds, 1)
-	require.Equal(t, map[types.NodeID]int64{1: 4}, changed)
+	require.Equal(t, map[types.NodeID]int64{1: 4}, marks.Changed)
 
 	b.SweepWorlds([]types.NodeID{1})
 	assert.False(t, b.SweepSettled())
@@ -1491,9 +1587,9 @@ func TestBatcherExposesTheWorldStore(t *testing.T) {
 	b.FeedConnected(true)
 	b.ForgetWorld(1)
 
-	worlds, changed = b.SnapshotWorlds()
+	worlds, marks = b.SnapshotWorlds()
 	assert.Empty(t, worlds)
-	assert.Empty(t, changed)
+	assert.Empty(t, marks.Changed)
 }
 
 // A head with no registry has no store, and every one of these is a no-op
@@ -1502,7 +1598,7 @@ func TestTheWorldStoreIsInertWithoutARegistry(t *testing.T) {
 	b := &Batcher{mapper: &mapper{}}
 
 	assert.NotPanics(t, func() {
-		b.LoadWorlds(map[types.NodeID]*registry.World{1: {}}, nil)
+		b.LoadWorlds(map[types.NodeID]*registry.World{1: {}}, WorldMarks{})
 		b.SweepWorlds([]types.NodeID{1})
 		b.WorldChanged(1, 1)
 		b.ForgetWorld(1)
@@ -1513,9 +1609,9 @@ func TestTheWorldStoreIsInertWithoutARegistry(t *testing.T) {
 
 	assert.True(t, b.SweepSettled())
 
-	worlds, changed := b.SnapshotWorlds()
+	worlds, marks := b.SnapshotWorlds()
 	assert.Nil(t, worlds)
-	assert.Nil(t, changed)
+	assert.Empty(t, marks.Changed)
 }
 
 // The reader is a pool of eight, never a connection per node.

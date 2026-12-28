@@ -443,8 +443,9 @@ func TestComputerListenerRefusesARemovedComputerOnceItsWorldIsRead(t *testing.T)
 		10*time.Second, 20*time.Millisecond)
 	requireUntouched(t, app, e)
 
-	// Wired as app.go wires it, the same answer heard by a sweep deletes it.
-	app.mapBatcher.OnWorldRemoved(func(nodeID types.NodeID) { _ = app.deleteRegistryNode(nodeID) })
+	// Wired as the head wires itself when it serves, the same answer heard
+	// by a sweep deletes it.
+	app.followRegistry()
 	app.mapBatcher.SweepWorlds(app.registeredNodes())
 
 	require.Eventually(t, func() bool {

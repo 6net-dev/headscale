@@ -118,8 +118,8 @@ func registeredRemovalNode(t *testing.T, app *Headscale) types.NodeView {
 }
 
 // sweepApp is an app in registry mode whose registry answers every World read
-// with what the test says, wired as app.go wires it: a read answered "removed"
-// deletes the node.
+// with what the test says, wired as the head wires itself when it serves: a read
+// answered "removed" deletes the node.
 func sweepApp(t *testing.T, answer http.HandlerFunc) *Headscale {
 	t.Helper()
 
@@ -144,7 +144,10 @@ func sweepApp(t *testing.T, answer http.HandlerFunc) *Headscale {
 	require.NoError(t, err)
 
 	app.mapBatcher = mapper.NewBatcherAndMapper(&cfg, app.state)
-	app.mapBatcher.OnWorldRemoved(func(id types.NodeID) { _ = app.deleteRegistryNode(id) })
+	app.followRegistry()
+	// This registry answers reads of Worlds and nothing else, so the nodes
+	// of these tests register without being recorded with it.
+	app.state.SetRegistryHook(nil)
 	app.mapBatcher.Start()
 	t.Cleanup(app.mapBatcher.Close)
 
@@ -312,6 +315,18 @@ type fakeWorldCache struct {
 	unread  map[types.NodeID]int64
 	settled bool
 
+	// shut and refused are what the cache says is closed and refused, and
+	// loadedMarks what it was handed at boot. unsaved is the signal that
+	// what it holds has changed; kept is what it was last told to keep.
+	shut        []types.NodeID
+	refused     map[types.NodeID]time.Time
+	loadedMarks mapper.WorldMarks
+	unsaved     chan struct{}
+	kept        []types.NodeID
+
+	// lines is how many of the stream's lines it has been told of.
+	lines int
+
 	// changes is every event handed over, for a test to wait on.
 	changes chan worldChange
 }
@@ -320,6 +335,7 @@ func newFakeWorldCache() *fakeWorldCache {
 	return &fakeWorldCache{
 		worlds:  map[types.NodeID]*registry.World{},
 		changes: make(chan worldChange, 32),
+		unsaved: make(chan struct{}, 1),
 	}
 }
 
@@ -345,6 +361,13 @@ func (f *fakeWorldCache) SweepSettled() bool {
 	return f.settled
 }
 
+func (f *fakeWorldCache) FeedLine() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.lines++
+}
+
 func (f *fakeWorldCache) FeedConnected(connected bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -356,19 +379,30 @@ func (f *fakeWorldCache) FeedConnected(connected bool) {
 	}
 }
 
-func (f *fakeWorldCache) SnapshotWorlds() (map[types.NodeID]*registry.World, map[types.NodeID]int64) {
+func (f *fakeWorldCache) SnapshotWorlds() (map[types.NodeID]*registry.World, mapper.WorldMarks) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.worlds, f.unread
+	return f.worlds, mapper.WorldMarks{Changed: f.unread, Refused: f.refused, Closed: f.shut}
 }
 
-func (f *fakeWorldCache) LoadWorlds(worlds map[types.NodeID]*registry.World, changed map[types.NodeID]int64) {
+func (f *fakeWorldCache) WorldsUnsaved() <-chan struct{} { return f.unsaved }
+
+func (f *fakeWorldCache) KeepWorlds(nodes []types.NodeID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.kept = nodes
+	f.steps = append(f.steps, "keep")
+}
+
+func (f *fakeWorldCache) LoadWorlds(worlds map[types.NodeID]*registry.World, marks mapper.WorldMarks) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.loaded = worlds
-	f.named = changed
+	f.named = marks.Changed
+	f.loadedMarks = marks
 	f.steps = append(f.steps, "load")
 }
 
@@ -530,9 +564,17 @@ func run(t *testing.T, runner *registryRunner) {
 		runner.run(ctx)
 	}()
 
+	// With a deadline: a runner that does not stop is a failure of the
+	// test that started it, and not ten minutes of nothing followed by the
+	// whole package timing out.
 	t.Cleanup(func() {
 		cancel()
-		<-done
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the runner did not stop within ten seconds of being told to")
+		}
 	})
 }
 

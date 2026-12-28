@@ -109,6 +109,10 @@ type worldCache interface {
 	// changed without an event: a read landed, a node was closed.
 	WorldsUnsaved() <-chan struct{}
 
+	// WorldAnswered is signalled when the registry answers a read of a
+	// World while the stream is down.
+	WorldAnswered() <-chan struct{}
+
 	// KeepWorlds drops what is held about every node that is not one of
 	// these and that the cache holds no World for.
 	KeepWorlds(nodes []types.NodeID)
@@ -262,8 +266,17 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.save()
 	}()
 
+	// answered and early are the reconnect that does not wait: see
+	// [registryRunner.pause].
+	answered := r.worlds.WorldAnswered()
+	early := false
+
 	for ctx.Err() == nil {
 		connected := false
+
+		// A read answered before this attempt says nothing about what
+		// the attempt will meet.
+		drain(answered)
 
 		err := r.stream.Changes(ctx, r.cursor, registry.ChangeHandler{
 			Connected: func() error {
@@ -321,6 +334,7 @@ func (r *registryRunner) run(ctx context.Context) {
 			// The connection worked; whatever ended it, the next
 			// attempt starts from the shortest wait again.
 			wait = r.backoff
+			early = false
 		}
 
 		if errors.Is(err, registry.ErrBehindHorizon) {
@@ -343,11 +357,33 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.report(err)
 		r.refusal(err, connected)
 
-		if !r.pause(ctx, jitter(wait)) {
+		// One attempt in each outage may be made without waiting the
+		// delay out, and only when nothing answered this one.
+		var cut <-chan struct{}
+		if !early && feedUnanswered(err, connected) {
+			cut = answered
+		}
+
+		went, short := r.pause(ctx, jitter(wait), cut)
+		if !went {
 			return
 		}
 
+		if short {
+			early = true
+
+			log.Info().Msg("the registry answered a read; asking for the change stream again without waiting")
+		}
+
 		wait = min(wait*2, r.backoffMax)
+	}
+}
+
+// drain takes a signal that is waiting, if one is.
+func drain(signal <-chan struct{}) {
+	select {
+	case <-signal:
+	default:
 	}
 }
 
@@ -724,6 +760,16 @@ func feedRefused(err error) bool {
 		errors.As(err, &status)
 }
 
+// feedUnanswered says whether an attempt at the stream met nothing at all: no
+// connection, or one that gave no response. An answer of any kind is not that,
+// and neither is this head declining to ask because its budget was spent.
+func feedUnanswered(err error, connected bool) bool {
+	return err != nil && !connected && !feedRefused(err) &&
+		!errors.Is(err, registry.ErrBehindHorizon) &&
+		!errors.Is(err, registry.ErrInvalidRequest) &&
+		!errors.Is(err, registry.ErrBusy)
+}
+
 // refusal notes whether the registry is refusing the stream.
 //
 // # A refused stream is said out loud
@@ -781,16 +827,34 @@ func (r *registryRunner) refusalDue() (time.Duration, bool) {
 
 // pause waits out the reconnect delay, and says a refusal that falls due
 // inside it rather than when the next attempt happens to be made: the delay
-// grows to a minute, and the line would be late by as much.
-func (r *registryRunner) pause(ctx context.Context, d time.Duration) bool {
+// grows to a minute, and the line would be late by as much. It answers false
+// when the head is stopping, and whether the wait was cut short.
+//
+// # The reconnect that does not wait
+//
+// The delay grows to a minute so that a registry coming back is not met by
+// every attempt it missed. But with the stream down the head hears of a change
+// only when it reads the node again, once a minute, so a change made just
+// after the registry came back could wait most of a minute for whichever of
+// the two came first. A read the registry answers is the registry being back,
+// and cut is how the runner hears of one: the wait ends there and the stream
+// is asked for at once.
+//
+// cut is nil unless the last attempt met nothing at all, and the caller hands
+// it over once in an outage. A registry that answered the attempt with a
+// refusal is there and has said no; asking it again each time it answers a
+// read would be asking for the stream at the rate the head reads, which is
+// what the delay is for. One early attempt that fails leaves the delay as it
+// was.
+func (r *registryRunner) pause(ctx context.Context, d time.Duration, cut <-chan struct{}) (bool, bool) {
 	for {
 		due, refused := r.refusalDue()
 		if !refused || due >= d {
-			return sleep(ctx, d)
+			return sleep(ctx, d, cut)
 		}
 
-		if !sleep(ctx, due) {
-			return false
+		if went, short := sleep(ctx, due, cut); !went || short {
+			return went, short
 		}
 
 		d -= due
@@ -816,15 +880,17 @@ func jitter(d time.Duration) time.Duration {
 }
 
 // sleep waits, and answers whether the wait finished rather than the process
-// shutting down.
-func sleep(ctx context.Context, d time.Duration) bool {
+// shutting down, and whether cut ended it early. A nil cut ends nothing.
+func sleep(ctx context.Context, d time.Duration, cut <-chan struct{}) (bool, bool) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 
 	select {
 	case <-timer.C:
-		return true
+		return true, false
+	case <-cut:
+		return true, true
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 }

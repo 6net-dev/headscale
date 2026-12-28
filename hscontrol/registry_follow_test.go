@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -472,4 +474,210 @@ func TestTheHeadDeletesANodeTheStreamSaysIsRemoved(t *testing.T) {
 	assert.True(t, present, "and no other")
 
 	assert.Equal(t, int64(5), *runner.cursor)
+}
+
+// scriptedStream is a change stream that ends each attempt as it is told to:
+// with an error at once, or, for a nil, by connecting and staying until the
+// head stops or the test ends it.
+type scriptedStream struct {
+	mu       sync.Mutex
+	script   []error
+	attempts []time.Time
+	end      chan struct{}
+}
+
+func newScriptedStream(script ...error) *scriptedStream {
+	return &scriptedStream{script: script, end: make(chan struct{}, 1)}
+}
+
+func (s *scriptedStream) Changes(ctx context.Context, _ *int64, h registry.ChangeHandler) error {
+	s.mu.Lock()
+	attempt := len(s.attempts)
+	s.attempts = append(s.attempts, time.Now())
+
+	var err error
+	if attempt < len(s.script) {
+		err = s.script[attempt]
+	}
+	s.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	err = h.Connected()
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.end:
+		return io.ErrUnexpectedEOF
+	}
+}
+
+func (s *scriptedStream) asked() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return len(s.attempts)
+}
+
+func (s *scriptedStream) askedAt(attempt int) time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.attempts[attempt-1]
+}
+
+// errNothingAnswered is an attempt at the stream that met nothing: what a
+// connection refused is to the runner.
+var errNothingAnswered = errors.New("dial tcp: connection refused")
+
+// answer says, as the cache does, that the registry answered a read.
+func (f *fakeWorldCache) answer() {
+	select {
+	case f.answered <- struct{}{}:
+	default:
+	}
+}
+
+// slowRunner is a runner whose reconnect delay no test waits out: a second
+// attempt can only be the one that does not wait.
+func slowRunner(t *testing.T, stream changeStream, cache *fakeWorldCache) *registryRunner {
+	t.Helper()
+
+	runner := newRegistryRunner(stream, cache, filepath.Join(t.TempDir(), "cache.json"))
+	runner.backoff = time.Hour
+	runner.backoffMax = time.Hour
+	runner.saveEvery = 0
+
+	return runner
+}
+
+// stays is that the stream is not asked for again in a while a cut wait would
+// have ended well inside, whatever happens meanwhile.
+func stays(t *testing.T, stream *scriptedStream, at int, meanwhile ...func()) {
+	t.Helper()
+
+	assert.Never(t, func() bool {
+		for _, do := range meanwhile {
+			do()
+		}
+
+		return stream.asked() != at
+	}, 300*time.Millisecond, 10*time.Millisecond)
+}
+
+// The registry was away: the stream's attempt met nothing, and the next is an
+// hour off. A read is answered, so the registry is back, and the stream is
+// asked for at once.
+func TestRunnerAsksForTheStreamAgainWhenAReadIsAnswered(t *testing.T) {
+	logs := followLogs(t)
+	stream := newScriptedStream(errNothingAnswered, nil)
+	cache := newFakeWorldCache()
+
+	run(t, slowRunner(t, stream, cache))
+
+	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+	stays(t, stream, 1)
+
+	cache.answer()
+
+	waitFor(t, "the attempt that does not wait", func() bool { return stream.asked() == 2 })
+	waitFor(t, "it to be said", func() bool {
+		return strings.Contains(logs.String(), "asking for the change stream again without waiting")
+	})
+}
+
+// A registry that answered the attempt, with a refusal, is there and has said
+// no. However many reads it answers, the stream is asked for when the delay
+// has run and not before: otherwise the head would ask for the stream as
+// often as it reads. The same when it was this head that declined to ask.
+func TestRunnerWaitsOutTheDelayWhenTheStreamWasRefused(t *testing.T) {
+	for name, err := range map[string]error{
+		"429":                     registry.ErrRateLimited,
+		"503":                     &registry.StatusError{Status: http.StatusServiceUnavailable},
+		"401":                     registry.ErrUnauthorized,
+		"410 with no cursor sent": &registry.BehindHorizonError{},
+		"422":                     registry.ErrInvalidRequest,
+		"the head's budget spent": registry.ErrBusy,
+	} {
+		t.Run(name, func(t *testing.T) {
+			stream := newScriptedStream(err, nil)
+			cache := newFakeWorldCache()
+
+			run(t, slowRunner(t, stream, cache))
+
+			waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+
+			stays(t, stream, 1, cache.answer)
+		})
+	}
+}
+
+// One attempt in an outage does not wait. It meets nothing either, and from
+// there the delay stands whatever is answered: a registry that answers reads
+// and gives no stream is asked for the stream once, not once a read.
+func TestRunnerAsksEarlyOnceInAnOutage(t *testing.T) {
+	stream := newScriptedStream(errNothingAnswered, errNothingAnswered, nil)
+	cache := newFakeWorldCache()
+
+	run(t, slowRunner(t, stream, cache))
+
+	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+	cache.answer()
+	waitFor(t, "the attempt that does not wait", func() bool { return stream.asked() == 2 })
+
+	stays(t, stream, 2, cache.answer)
+}
+
+// A read answered before the attempt says nothing about what the attempt
+// met: it does not cut the wait that follows.
+func TestRunnerTakesNoAnswerFromBeforeTheAttempt(t *testing.T) {
+	stream := newScriptedStream(errNothingAnswered, nil)
+	cache := newFakeWorldCache()
+	cache.answer()
+
+	run(t, slowRunner(t, stream, cache))
+
+	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+	stays(t, stream, 1)
+}
+
+// Once the stream has connected the outage is over, and the next one has its
+// own attempt that does not wait. The delay here is two seconds, of which at
+// least one is waited, so an attempt inside half a second of the answer is
+// the early one.
+func TestRunnerAsksEarlyAgainInTheNextOutage(t *testing.T) {
+	stream := newScriptedStream(errNothingAnswered, nil, errNothingAnswered, nil)
+	cache := newFakeWorldCache()
+
+	runner := slowRunner(t, stream, cache)
+	runner.backoff = 2 * time.Second
+	runner.backoffMax = time.Hour
+	run(t, runner)
+
+	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+	cache.answer()
+	waitFor(t, "the first outage's early attempt", func() bool { return stream.asked() == 2 })
+	assert.Less(t, stream.askedAt(2).Sub(stream.askedAt(1)), 900*time.Millisecond)
+
+	// The stream ends. It had connected, so the registry was there a
+	// moment ago and the short delay is waited out, reads answered or not.
+	// The attempt after it meets nothing: a second outage.
+	stream.end <- struct{}{}
+
+	stays(t, stream, 2, cache.answer)
+	waitFor(t, "the attempt after the delay", func() bool { return stream.asked() == 3 })
+	assert.GreaterOrEqual(t, stream.askedAt(3).Sub(stream.askedAt(2)), 900*time.Millisecond,
+		"a stream that had connected is asked for again after the delay, answers or no answers")
+
+	answeredAt := time.Now()
+
+	cache.answer()
+	waitFor(t, "the second outage's early attempt", func() bool { return stream.asked() == 4 })
+	assert.Less(t, stream.askedAt(4).Sub(answeredAt), 900*time.Millisecond)
 }

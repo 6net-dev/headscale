@@ -511,15 +511,14 @@ func TestSentIDWhenTheCommitFails(t *testing.T) {
 
 var errNotReserved = errors.New("not reserved")
 
-// TestNoIDIsSentThatIsNotReserved: where the head cannot reserve an id, the
-// registration fails with nothing sent and nothing written.
-func TestNoIDIsSentThatIsNotReserved(t *testing.T) {
-	h := newSendingHead(t)
-	d := h.device(t)
+// refuseReservations makes the head unable to reserve a node id, until the
+// function it answers is called.
+func refuseReservations(t *testing.T, s *State) func() {
+	t.Helper()
 
 	refuse := true
 
-	err := h.s.db.DB.Callback().Row().Before("gorm:row").
+	err := s.db.DB.Callback().Row().Before("gorm:row").
 		Register("test:not_reserved", func(tx *gorm.DB) {
 			if refuse && strings.Contains(tx.Statement.SQL.String(), "sqlite_sequence") {
 				_ = tx.AddError(errNotReserved)
@@ -527,12 +526,23 @@ func TestNoIDIsSentThatIsNotReserved(t *testing.T) {
 		})
 	require.NoError(t, err)
 
-	_, err = h.register(d)
+	return func() { refuse = false }
+}
+
+// TestNoIDIsSentThatIsNotReserved: where the head cannot reserve an id, the
+// registration fails with nothing sent and nothing written.
+func TestNoIDIsSentThatIsNotReserved(t *testing.T) {
+	h := newSendingHead(t)
+	d := h.device(t)
+
+	reserve := refuseReservations(t, h.s)
+
+	_, err := h.register(d)
 	require.ErrorIs(t, err, errNotReserved)
 	require.Empty(t, h.r.ids())
 	assertNoNodes(t, h.s)
 
-	refuse = false
+	reserve()
 
 	node, err := h.register(d)
 	require.NoError(t, err)

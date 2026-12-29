@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
+	"github.com/rs/zerolog/log"
 	"tailscale.com/types/key"
 )
 
@@ -128,6 +131,23 @@ func (s *State) SetRegistryHook(hook RegistryHook) {
 	s.registry = hook
 }
 
+// registryCallsTimeout bounds the calls of the registry made inside one write.
+// One call waits five seconds at the most for the head's budget and
+// [registry.Client] deadlines the call itself at five. Where a call the
+// registry did not answer is sent again first there are two or three, and they
+// share the ten seconds one could take: a write is held open no longer for it.
+const registryCallsTimeout = 10 * time.Second
+
+// registryCalls is the context the calls inside one write are made under.
+//
+// From context.Background rather than a request context: what is being bounded
+// is a database transaction the head has open, and a client that hangs up
+// mid-registration must not leave the head and Gentility disagreeing about
+// whether the node exists.
+func registryCalls() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), registryCallsTimeout)
+}
+
 // recordRegistration reports a pre-auth-key registration to Gentility from
 // inside the write that allocated the node id (design §4 channel 3). The
 // caller returns its error, which rolls the row back.
@@ -135,40 +155,80 @@ func (s *State) SetRegistryHook(hook RegistryHook) {
 // Only a pre-auth-key registration is reported: an enrollment is what the
 // pre-auth key id identifies, and an interactive or OIDC registration has
 // none.
+//
+// If this machine registered with this key before and that got no answer, the
+// node key it had then is registered again, under this node's id, and rotated
+// to the one it has now. See [unansweredCalls]. If the registry refuses it, no
+// other call is made and it stays remembered: the refusal may be of the id, and
+// the next attempt has another.
+//
+// It is never passed over, however often it is answered 5xx. The registry may
+// have it, and then refuses the key for good once it is registered under
+// another node key.
+//
+// It answers as well what Gentility may have recorded by the time it returns,
+// for the caller to remember if the write is not committed.
 func (s *State) recordRegistration(
 	params newNodeParams,
 	nodeID types.NodeID,
-) (*registry.World, error) {
+) (*registry.World, unansweredRegistration, error) {
+	var none unansweredRegistration
+
 	if s.registry == nil || params.PreAuthKey == nil {
 		// Nothing here can say whose key this is.
 		if params.ComputerListener {
-			return nil, errNotAComputer
+			return nil, none, errNotAComputer
 		}
 
-		return nil, nil //nolint:nilnil // no registry, no world
+		return nil, none, nil
 	}
 
-	// context.Background rather than a request context: what is being
-	// bounded here is a database transaction the head has open, and the
-	// call is already bounded for exactly that reason. It waits five
-	// seconds at the most for the head's budget of calls, and
-	// [registry.Client] then deadlines the call itself at five, so the
-	// transaction is held open for ten seconds at the most. A client that
-	// hangs up mid-registration must not leave the head and Gentility
-	// disagreeing about whether the node exists.
-	world, err := s.registry.Registered(context.Background(), registry.Registration{
+	ctx, cancel := registryCalls()
+	defer cancel()
+
+	sent := unansweredRegistration{machine: params.MachineKey, nodeKey: params.NodeKey}
+
+	before, again := s.calls.registration(params.PreAuthKey, params.MachineKey, time.Now())
+	if again {
+		sent = before
+
+		log.Info().
+			Uint64(zf.NodeID, nodeID.Uint64()).
+			Str(zf.MachineKey, params.MachineKey.ShortString()).
+			Str(zf.NodeKeyExisting, before.nodeKey.ShortString()).
+			Str(zf.NodeKeyRequest, params.NodeKey.ShortString()).
+			Uint64(zf.AuthKeyID, params.PreAuthKey.ID).
+			Msg("The registry did not answer this machine's last registration: sending that one again first")
+	}
+
+	world, err := s.registry.Registered(ctx, registry.Registration{
 		PreauthKeyID: strconv.FormatUint(params.PreAuthKey.ID, 10),
-		NodeKey:      params.NodeKey.String(),
+		NodeKey:      sent.nodeKey.String(),
 		MachineKey:   params.MachineKey.String(),
 		HeadNodeID:   registry.NodeID(nodeID.Uint64()),
 
 		ComputerListener: params.ComputerListener,
 	})
 	if err != nil {
-		return nil, registrationRefusal(err)
+		if !mayBeRecorded(err) {
+			sent = none
+		}
+
+		return nil, sent, registrationRefusal(err)
 	}
 
-	return world, nil
+	sent.moved, err = s.recordMoves(ctx, nodeID, sent.moved, sent.nodeKey, params.NodeKey)
+	if err != nil {
+		return nil, sent, rotationRefusal(err)
+	}
+
+	// A World rendered before the rotation is one for another node key. The
+	// change stream names the node when there is one for this.
+	if !sent.moved.isZero() {
+		world = nil
+	}
+
+	return world, sent, nil
 }
 
 // seedWorld caches the World a registration answered with, under the id the
@@ -221,22 +281,121 @@ func registrationRefusal(err error) error {
 //
 // Idempotent on the new key: a retry after a lost response offers the same
 // (old, new) pair and is answered 204 again, so a head whose transaction
-// failed simply tries the whole thing once more.
-func (s *State) recordRotation(nodeID types.NodeID, oldKey, newKey key.NodePublic) error {
+// failed simply tries the whole thing once more. A retry to another new key is
+// not, so a rotation of this node that got no answer is sent again first, and
+// this one from the node key that one named. See [unansweredCalls].
+//
+// It answers as well the last rotation Gentility may have recorded by the time
+// it returns, for the caller to remember if the write is not committed.
+func (s *State) recordRotation(
+	nodeID types.NodeID,
+	pak *types.PreAuthKey,
+	oldKey, newKey key.NodePublic,
+) (nodeKeyMove, error) {
 	if s.registry == nil {
-		return nil
+		return nodeKeyMove{}, nil
 	}
 
-	err := s.registry.Rotated(context.Background(), registry.Rotation{
-		HeadNodeID: registry.NodeID(nodeID.Uint64()),
-		OldKey:     oldKey.String(),
-		NewKey:     newKey.String(),
-	})
+	ctx, cancel := registryCalls()
+	defer cancel()
+
+	before := s.calls.rotation(nodeID, time.Now())
+	if !before.isZero() {
+		log.Info().
+			Uint64(zf.NodeID, nodeID.Uint64()).
+			Str(zf.NodeKeyExisting, before.to.ShortString()).
+			Str(zf.NodeKeyRequest, newKey.ShortString()).
+			Uint64(zf.AuthKeyID, pak.ID).
+			Msg("The registry did not answer this node's last rotation: sending that one again first")
+	}
+
+	moved, err := s.recordMoves(ctx, nodeID, before, oldKey, newKey)
 	if err != nil {
-		return rotationRefusal(err)
+		return moved, rotationRefusal(err)
 	}
 
-	return nil
+	return moved, nil
+}
+
+// recordMoves has Gentility move a node to the node key `to`. before is the
+// last rotation of it that may be recorded, and is sent again first. from is
+// the node key Gentility has for the node where there is none.
+//
+// before is passed over, and `to` is sent from the node key before it, in two
+// cases. The registry refused it: it is not recorded, and whether the registry
+// takes the new one is for the registry to say. Or it has been answered 5xx
+// [maxFailedResends] times in a row. Not where `to` is one of its own two node keys: the
+// one it names would be the same call again, and for the one before it there
+// would be no call to make, and nothing to say which of the two the registry
+// has.
+//
+// It answers the last rotation that may be recorded now. One that may be
+// recorded has only two outcomes, and after it is accepted only one, so the
+// last is all there is to remember. One that was passed over for its 5xx is still
+// the one to remember if the registry did not judge the new one either: it is
+// the registry that is failing then, and not the call.
+func (s *State) recordMoves(
+	ctx context.Context,
+	nodeID types.NodeID,
+	before nodeKeyMove,
+	from, to key.NodePublic,
+) (nodeKeyMove, error) {
+	// Whether before is passed over with nothing known of it.
+	unsettled := false
+
+	if !before.isZero() {
+		err := s.sendMove(ctx, nodeID, before)
+		if answeredServerError(err) {
+			before.failed++
+			unsettled = before.failed >= maxFailedResends
+		} else {
+			before.failed = 0
+		}
+
+		switch {
+		case err == nil:
+			from = before.to
+		case to != before.from && to != before.to &&
+			(unsettled || errors.Is(err, registry.ErrRefused)):
+			logPassedOver(nodeID, before.to, to, err)
+
+			from = before.from
+		default:
+			return before, err
+		}
+	}
+
+	if from == to {
+		return before, nil
+	}
+
+	move := nodeKeyMove{from: from, to: to}
+
+	err := s.sendMove(ctx, nodeID, move)
+	if !mayBeRecorded(err) || (unsettled && registryDidNotJudge(err)) {
+		return before, err
+	}
+
+	return move, err
+}
+
+// logPassedOver logs that the registry did not accept a call sent again, and
+// that the one the device asks for now is sent without it.
+func logPassedOver(nodeID types.NodeID, before, now key.NodePublic, err error) {
+	log.Warn().
+		Err(err).
+		Uint64(zf.NodeID, nodeID.Uint64()).
+		Str(zf.NodeKeyExisting, before.ShortString()).
+		Str(zf.NodeKeyRequest, now.ShortString()).
+		Msg("The registry does not accept the call sent again: sending the new one without it")
+}
+
+func (s *State) sendMove(ctx context.Context, nodeID types.NodeID, move nodeKeyMove) error {
+	return s.registry.Rotated(ctx, registry.Rotation{
+		HeadNodeID: registry.NodeID(nodeID.Uint64()),
+		OldKey:     move.from.String(),
+		NewKey:     move.to.String(),
+	})
 }
 
 // rotationRefusal is [registrationRefusal]'s counterpart for §2.3's rotate

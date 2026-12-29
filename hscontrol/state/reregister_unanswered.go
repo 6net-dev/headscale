@@ -14,8 +14,9 @@ import (
 
 // maxUnansweredReregistrations is how many times one node may be given a new
 // node key under [pakReregisterUnanswered] in one run of the head. Each one is
-// a rotation, and on a head with a registry a rotation is a call to it, paid
-// from the one budget every call the head makes is paid from.
+// a rotation, and on a head with a registry a rotation is a call to it, or two
+// where the last got no answer ([unansweredCalls]), paid from the one budget
+// every call the head makes is paid from.
 const maxUnansweredReregistrations = 3
 
 // pakReregisterUnanswered reports whether n is a node that pak made and that
@@ -154,11 +155,15 @@ func registryDidNotJudge(err error) bool {
 		return true
 	}
 
-	if status, ok := errors.AsType[*registry.StatusError](err); ok {
-		return status.Status >= http.StatusInternalServerError
-	}
-
 	_, unreached := errors.AsType[*url.Error](err)
 
-	return unreached
+	return unreached || answeredServerError(err)
+}
+
+// answeredServerError reports whether err is an answer of the registry's with a
+// 5xx status.
+func answeredServerError(err error) bool {
+	status, ok := errors.AsType[*registry.StatusError](err)
+
+	return ok && status.Status >= http.StatusInternalServerError
 }

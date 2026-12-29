@@ -677,18 +677,14 @@ func TestRegistryRotationIsPublishedOnceRecorded(t *testing.T) {
 // returned — so the row is rolled back and that id never existed on the head.
 //
 // The retry does not resume the first attempt. There is no node to find by
-// machine key, so the head allocates an id afresh and reports THAT, and
-// whether it is the same number is the database's business rather than
-// anything this channel promises: a rolled-back insert may or may not return
-// its id to the pool, and another machine may take it in between. Both are
-// covered here.
+// machine key, so the head reserves an id afresh and reports THAT. The first
+// id was sent, so it is given to nobody again: neither to the retry nor to
+// another machine that enrolls in between.
 //
-// Neither leaves Gentility wrong, and that is the property worth holding on
-// to: register is by content, the enrollment is registered and not yet
-// exchanged, so whichever node next claims an id rebinds it. Gentility's
-// stale record for an id the head abandoned is corrected by the registration
-// of whoever ends up holding it, and the World it answers is nil in exactly
-// that case (see [registry.RegistrationResult]).
+// Gentility is right after it as well: register is by content, and the
+// enrollment is registered and not yet exchanged, so the retry rebinds it to
+// the id it comes with, and the World it answers is nil in exactly that case
+// (see [registry.RegistrationResult]).
 //
 // A lost response produces the rollback rather than a failed commit:
 // [hsdb.Write] commits after its callback returns and gorm offers no hook on
@@ -723,9 +719,8 @@ func TestRegistryRetryAfterALostAcceptanceRebinds(t *testing.T) {
 
 	fake.answers(http.StatusOK, `{"node_id":"node-1","world":null}`)
 
-	// A different machine enrolls before the retry, and is free to be given
-	// the very id Gentility was told about — the head abandoned it, so
-	// nothing has a claim on it.
+	// A different machine enrolls before the retry, and is not given the id
+	// Gentility was told about.
 	other := key.NewMachine()
 
 	otherNode, _, err := s.HandleNodeFromPreAuthKey(
@@ -734,8 +729,8 @@ func TestRegistryRetryAfterALostAcceptanceRebinds(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Now the retry. The one-shot key is still spendable, and the id is
-	// allocated afresh.
+	// Now the retry. The one-shot key is still spendable, and the id is a
+	// new one.
 	retried, _, err := s.HandleNodeFromPreAuthKey(firstReq, first.Public())
 	require.NoError(t, err)
 
@@ -749,9 +744,8 @@ func TestRegistryRetryAfterALostAcceptanceRebinds(t *testing.T) {
 	assert.Equal(t, registrations[0].PreauthKeyID, registrations[2].PreauthKeyID,
 		"it is the same enrollment, rebound")
 
-	// The abandoned id went to the other machine, and that machine's own
-	// registration is what corrects Gentility's record of it.
-	assert.Equal(t, registrations[0].HeadNodeID, registrations[1].HeadNodeID)
+	// The other machine has an id of its own.
+	assert.NotEqual(t, registrations[0].HeadNodeID, registrations[1].HeadNodeID)
 	assert.Equal(t, registry.NodeID(otherNode.ID().Uint64()), registrations[1].HeadNodeID)
 	assert.NotEqual(t, registrations[0].MachineKey, registrations[1].MachineKey)
 }

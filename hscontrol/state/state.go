@@ -1963,9 +1963,23 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	// below has committed — see [State.seedWorld].
 	var registeredWorld *registry.World
 
-	// New node - database first to get ID, then [NodeStore]
+	// An id the head has sent to the registry is not given to another
+	// machine. The write below sends the id and may then be undone, so the id
+	// is reserved first, in a write of its own that is not undone with it. One
+	// attempt takes one id, kept or not. A node that is not reported to the
+	// registry is given its id by the database as it is inserted.
+	if s.registry != nil && params.PreAuthKey != nil {
+		nodeToRegister.ID, err = s.db.ReserveNodeID()
+		if err != nil {
+			return types.NodeView{}, err
+		}
+	}
+
+	// New node - database first, then [NodeStore]
 	savedNode, err := hsdb.Write(s.db.DB, func(tx *gorm.DB) (*types.Node, error) {
-		err := tx.Save(&nodeToRegister).Error
+		// Create and not Save: a Save of a node that has an id would
+		// overwrite a row that has the same one.
+		err := tx.Create(&nodeToRegister).Error
 		if err != nil {
 			return nil, fmt.Errorf("saving node: %w", err)
 		}
@@ -1979,7 +1993,7 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 
 		// Gentility records the registration before the head commits it
 		// (design §4 channel 3). Here and not a line earlier or later:
-		// the id it names exists only after tx.Save, and returning an
+		// the row is written and nothing is committed, and returning an
 		// error rolls the row back so the head never holds a node
 		// Gentility has not recorded — refusal and outage alike.
 		//
@@ -1996,16 +2010,12 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		// lost, or a commit that failed after this returned — is a
 		// different thing, and the reason register is idempotent by
 		// CONTENT rather than by head node id. The row was rolled
-		// back, so there is no node to find by machine key and the id
-		// is allocated afresh; whether that is the same number is the
-		// database's business, since a rolled-back insert may or may
-		// not return its id to the pool and another machine may take
-		// it in between. Either way the head reports the id it ends up
-		// holding. If the retry is under the same node key Gentility
-		// rebinds: the enrollment is registered and not yet exchanged,
-		// and the record it held names an id nothing will ever poll.
-		// Its stale record for an id the head abandoned is corrected
-		// by the registration of whoever ends up holding it.
+		// back, so there is no node to find by machine key, and the
+		// retry is given an id of its own: the first was reserved and
+		// is given to nobody. If the retry is under the same node key
+		// Gentility rebinds: the enrollment is registered and not yet
+		// exchanged, and the record it held names an id nothing will
+		// ever poll.
 		//
 		// A client that made a new node key for the retry is not
 		// rebound. Gentility holds an enrollment to the node key it

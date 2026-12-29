@@ -37,6 +37,8 @@ var (
 		"node not found in registration cache",
 	)
 	ErrCouldNotConvertNodeInterface = errors.New("failed to convert node interface")
+
+	errNoNodeID = errors.New("the database has no sequence for the ids of the nodes table")
 )
 
 // ListPeers returns peers of node, regardless of any Policy or if the node is expired.
@@ -339,6 +341,53 @@ func RegisterNodeForTest(tx *gorm.DB, node types.Node, ipv4 *netip.Addr, ipv6 *n
 		Msg("Test node registered with the database")
 
 	return &node, nil
+}
+
+// ReserveNodeID takes the next node id and commits that it is taken, in a
+// write of its own. No node is given it again, whatever becomes of the node it
+// was reserved for: not when the write of that node is undone, and not after a
+// restart. The caller creates the node with it.
+//
+// The id is above every id the nodes table has given out and every id in it.
+//
+// SQLite counts the ids of the table in a row of sqlite_sequence, which is
+// undone with the transaction that moved it, so the row is moved here. A table
+// that never held a node has no such row yet. A Postgres sequence is not undone
+// with a transaction; it is asked in a transaction of its own all the same,
+// because its last value is only sure to be on disk once one that took it has
+// committed.
+func (hsdb *HSDatabase) ReserveNodeID() (types.NodeID, error) {
+	return Write(hsdb.DB, func(tx *gorm.DB) (types.NodeID, error) {
+		var id *uint64
+
+		if tx.Name() == types.DatabasePostgres {
+			err := tx.Raw(`SELECT nextval(pg_get_serial_sequence('nodes', 'id'))`).Scan(&id).Error
+			if err != nil {
+				return 0, fmt.Errorf("reserving a node id: %w", err)
+			}
+		} else {
+			err := tx.Raw(`UPDATE sqlite_sequence
+				SET seq = max(seq, (SELECT coalesce(max(id), 0) FROM nodes)) + 1
+				WHERE name = 'nodes' RETURNING seq`).Scan(&id).Error
+			if err != nil {
+				return 0, fmt.Errorf("reserving a node id: %w", err)
+			}
+
+			if id == nil {
+				err := tx.Raw(`INSERT INTO sqlite_sequence (name, seq)
+					SELECT 'nodes', coalesce(max(id), 0) + 1 FROM nodes RETURNING seq`).Scan(&id).Error
+				if err != nil {
+					return 0, fmt.Errorf("reserving the first node id: %w", err)
+				}
+			}
+		}
+
+		if id == nil || *id == 0 {
+			return 0, errNoNodeID
+		}
+
+		return types.NodeID(*id), nil
+	})
 }
 
 // NodeSetNodeKey sets the node key of a node and saves it to the database.

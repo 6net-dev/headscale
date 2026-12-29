@@ -19,6 +19,14 @@ an outage rolls the node write back and the node never existed, and the client
 retries, which is safe because the registry's register is idempotent by content
 and its rotate is idempotent on the new key.
 
+**An id the head has sent to the registry is not given to another machine.** The
+head reserves the id of a new node in a write of its own before the one that
+sends it, so the id stays taken when that write is undone and after a restart,
+on SQLite and on Postgres. Each attempt to register a new node takes one id,
+whether or not the node is kept, so ids have gaps. If the registry refuses an id
+because it has another node under it, that attempt fails and the next one is
+sent with a new id.
+
 Cut off from the registry, the head is **fail-static, not fail-closed**: it goes
 on serving the netmaps it last rendered — including access the registry has
 since revoked — for as long as the cut lasts, which is why the revocation SLA

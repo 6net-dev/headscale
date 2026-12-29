@@ -420,6 +420,76 @@ leaves the node under the node key it had. One the registry refused is one of
 the three. One it did not judge is not: it could not be reached, or answered 5xx
 or 429, or the head had no call left to make.
 
+### A call the registry did not answer
+
+The registry can lose an answer too. The head calls it from inside its own
+write and undoes the write when the call gets no answer, but the registry may
+have recorded the call. It then holds a node key the head does not, and refuses
+what the device sends next, which is under another node key again.
+
+So the head remembers the call, and sends that same one again before the new
+one. If the registry had recorded it, it accepts it again. If it had not, it
+judges it then, as it would have the first time, and may refuse it.
+
+The same is done when the registry recorded a call and said so, and the head's
+own commit then failed.
+
+- **A registration** is remembered by its pre-auth key and machine. The next one
+  from that machine with that key is made in one write: the first node key is
+  registered again, under the id the new node has, and then rotated to the node
+  key the device has now. The id is a new one for each attempt, as for any
+  registration.
+- **A rotation** is remembered by its node, whichever pre-auth key it came with.
+  It is sent again, and the node is then rotated from the node key it named.
+
+A call has had no answer when the registry could not be reached, when the time
+for it ran out, when the answer could not be read, and when it was a 5xx or
+another status the head has no meaning for. A refusal (401, 404, 409 or 422, and
+for a registration 403 or 410) or a 429 says the call was not recorded, and a
+call the head had no budget for was not sent, so none of those is remembered.
+
+What is remembered decides nothing about who may register. It is looked at only
+once a request has been let through, and never for another machine or another
+node, nor a registration for another pre-auth key.
+
+The registry may not accept the call it is sent again:
+
+- **It refuses a registration.** No other call is made, nothing is written, and
+  the device is told as it is of any refusal. The registration stays remembered,
+  because the refusal may be of the id, and the next attempt has another. If it
+  is of anything else, each attempt with that pre-auth key is refused in the
+  same way for as long as the registration is remembered. That is so for a first
+  call the registry never judged and would have refused. **A new pre-auth key
+  clears it.**
+- **It answers a registration 5xx.** The attempt fails and the registration stays
+  remembered, however often that happens. The registry may have recorded it, and
+  the key is then bound to the node key it names, so no other is registered with
+  that key. One that is answered 5xx for good is cleared by a new pre-auth key
+  too.
+- **It refuses a rotation.** The registry does not have it, so the new one is
+  sent in the same write, from the node key before it, and is judged by itself.
+- **It answers a rotation 5xx.** The attempt fails and the rotation stays
+  remembered. From the third 5xx in a row to the same one sent again, the new
+  one is sent in the same write without it, so a call that keeps failing does
+  not stand in the way of the ones after it. If the new one is not judged
+  either, the first is still the one remembered.
+
+At most 4096 calls are remembered at a time, with one for a pre-auth key's
+registration and one for a node. One is dropped when the head has kept what the
+device asked for, when its node is deleted, and an hour after it was last sent.
+A registration is dropped when its pre-auth key expires, if that is sooner. When
+4096 are held a new one is not remembered, a warning is logged, and none is
+dropped to make room.
+
+The calls of one write share ten seconds, which is what one call may take, so a
+write is held open no longer than before.
+
+**They are in memory: a head that restarts forgets them, and a device whose
+registration or rotation was unanswered at that moment may be refused until its
+node, if the head has one, is removed and it is given a new key.**
+
+### What remains
+
 Two gaps remain:
 
 - **A sender that has gone and has not been seen to go.** The head knows that a

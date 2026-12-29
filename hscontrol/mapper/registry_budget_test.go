@@ -1073,9 +1073,14 @@ func TestANodeNamedAgainKeepsItsPlaceInTheQueue(t *testing.T) {
 	}
 
 	// Each a millisecond after the last, so that the order is the order
-	// they were named in.
+	// they were named in. The budget earns a read about every 125 names, and
+	// the node named then is read at once, ahead of the queue. A read that
+	// is started and not yet sent holds back what the budget earns, so each
+	// is waited for: that node is then always the same one, and not the one
+	// followed below.
 	for id := 1; id <= nodes; id++ {
 		name(id, 2)
+		b.s.reads.Wait()
 		b.tick.advance(time.Millisecond)
 	}
 

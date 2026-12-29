@@ -205,6 +205,10 @@ type State struct {
 	// unanswered counts the re-registrations let through for a node that
 	// was never heard from. See [pakReregisterUnanswered].
 	unanswered unansweredReregistrations
+
+	// calls remembers what the registry may have recorded and the head did
+	// not keep.
+	calls unansweredCalls
 }
 
 // lockRegistration serialises registration for a single machine key and
@@ -620,6 +624,7 @@ func (s *State) DeleteNode(node types.NodeView) (change.Change, error) {
 	}
 
 	s.nodeStore.DeleteNode(node.ID())
+	s.calls.forgetRotation(node.ID())
 
 	s.ipAlloc.FreeIPs(node.IPs())
 
@@ -1963,6 +1968,9 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	// below has committed — see [State.seedWorld].
 	var registeredWorld *registry.World
 
+	// What Gentility may have recorded of it, if the write does not commit.
+	var sent unansweredRegistration
+
 	// An id the head has sent to the registry is not given to another
 	// machine. The write below sends the id and may then be undone, so the id
 	// is reserved first, in a write of its own that is not undone with it. One
@@ -2017,21 +2025,30 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		// exchanged, and the record it held names an id nothing will
 		// ever poll.
 		//
-		// A client that made a new node key for the retry is not
+		// A client that made a new node key for the retry would not be
 		// rebound. Gentility holds an enrollment to the node key it
 		// was registered under, and refuses another
-		// ([registry.ErrCompromised]).
-		world, err := s.recordRegistration(params, nodeToRegister.ID)
-		if err != nil {
-			return nil, err
-		}
+		// ([registry.ErrCompromised]). So the head remembers the one it
+		// sent, and sends it again: see [unansweredCalls].
+		var refused error
 
-		registeredWorld = world
+		registeredWorld, sent, refused = s.recordRegistration(params, nodeToRegister.ID)
+		if refused != nil {
+			return nil, refused
+		}
 
 		return &nodeToRegister, nil
 	})
 	if err != nil {
+		if params.PreAuthKey != nil {
+			s.calls.rememberRegistration(params.PreAuthKey, sent, time.Now())
+		}
+
 		return types.NodeView{}, err
+	}
+
+	if params.PreAuthKey != nil {
+		s.calls.forgetRegistration(params.PreAuthKey.ID)
 	}
 
 	// Committed, so the node the World describes exists. Before the
@@ -2747,6 +2764,9 @@ func (s *State) HandleNodeFromPreAuthKey(
 		pendingNode := existingNodeSameUser.AsStruct()
 		rereg(pendingNode)
 
+		// What Gentility may have recorded, if the write does not commit.
+		var moved nodeKeyMove
+
 		_, err = hsdb.Write(s.db.DB, func(tx *gorm.DB) (*types.Node, error) {
 			// Explicitly select all node columns so GORM includes nil/zero-value fields
 			// (see nodeUpdateColumns comment). AuthKeyID is normally excluded to
@@ -2798,7 +2818,8 @@ func (s *State) HandleNodeFromPreAuthKey(
 			}
 
 			if isNodeKeyRotation {
-				if err := s.recordRotation(existingNodeSameUser.ID(), priorNodeKey, regReq.NodeKey); err != nil { //nolint:noinlineerr
+				moved, err = s.recordRotation(existingNodeSameUser.ID(), pak, priorNodeKey, regReq.NodeKey)
+				if err != nil {
 					return nil, err
 				}
 			}
@@ -2806,11 +2827,17 @@ func (s *State) HandleNodeFromPreAuthKey(
 			return nil, nil //nolint:nilnil // intentional: transaction success
 		})
 		if err != nil {
+			s.calls.rememberRotation(existingNodeSameUser.ID(), moved, time.Now())
+
 			if letThrough != nil && registryDidNotJudge(err) {
 				s.unanswered.giveBack(existingNodeSameUser.ID())
 			}
 
 			return types.NodeView{}, change.Change{}, fmt.Errorf("writing node to database: %w", err)
+		}
+
+		if isNodeKeyRotation {
+			s.calls.forgetRotation(existingNodeSameUser.ID())
 		}
 
 		// Committed, and Gentility has recorded it. Now the head may say so.

@@ -146,6 +146,16 @@ func (b *bench) closed(nodeID types.NodeID) bool {
 	return b.s.view(nodeID, 0).closed
 }
 
+// marked is whether a node is marked closed in the store. Unlike [bench.closed]
+// it builds no map for the node, which is itself a reason to ask the registry
+// about it.
+func (b *bench) marked(nodeID types.NodeID) bool {
+	b.s.mu.Lock()
+	defer b.s.mu.Unlock()
+
+	return b.s.entries[nodeID].closed
+}
+
 func (b *bench) revision(nodeID types.NodeID) int64 {
 	return revisionOf(b.s.view(nodeID, 0).world)
 }

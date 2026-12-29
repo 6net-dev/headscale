@@ -9,13 +9,17 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/metrics"
 	"github.com/juanfont/headscale/hscontrol/capver"
+	"github.com/juanfont/headscale/hscontrol/registry"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/net/http2"
@@ -750,9 +754,65 @@ func (ns *noiseServer) PollNetMapHandler(
 	}
 }
 
-func regErr(err error) *tailcfg.RegisterResponse {
-	return &tailcfg.RegisterResponse{Error: err.Error()}
+// What a device is told of a registration that failed in a way that has no
+// [HTTPError].
+const (
+	regErrRequest     = "invalid register request"
+	regErrTags        = "requested tags are invalid or not permitted"
+	regErrBusy        = "too many registrations at the moment, try again"
+	regErrNotRecorded = "the registry did not record the registration, try again"
+	regErrInternal    = "registration failed on the server"
+)
+
+// maxLoggedRegErr is how much of the text of an error [regErr] logs, in bytes.
+const maxLoggedRegErr = 400
+
+// regErr is the answer to a registration that failed with err. The device is
+// told what kind of failure it was. The text of err is for the log, which has
+// the first [maxLoggedRegErr] bytes of it.
+func regErr(err error, machineKey key.MachinePublic) *tailcfg.RegisterResponse {
+	told := regErrText(err)
+
+	text := err.Error()
+	if len(text) > maxLoggedRegErr {
+		text = strings.ToValidUTF8(text[:maxLoggedRegErr], "") + "..."
+	}
+
+	log.Error().
+		Str(zerolog.ErrorFieldName, text).
+		Str(zf.MachineKey, machineKey.ShortString()).
+		Str("told", told).
+		Msg("registration failed")
+
+	return &tailcfg.RegisterResponse{Error: told}
 }
+
+func regErrText(err error) string {
+	// Refusals whose text is fixed.
+	for _, refusal := range []error{
+		state.ErrNodeKeyInUse,
+		state.ErrAmbiguousNodeOwnership,
+	} {
+		if errors.Is(err, refusal) {
+			return refusal.Error()
+		}
+	}
+
+	switch {
+	case errors.Is(err, errRegisterRequest):
+		return regErrRequest
+	case errors.Is(err, state.ErrRequestedTagsInvalidOrNotPermitted):
+		return regErrTags
+	case errors.Is(err, registry.ErrBusy), errors.Is(err, registry.ErrRateLimited):
+		return regErrBusy
+	case errors.Is(err, state.ErrRegistryNotRecorded):
+		return regErrNotRecorded
+	default:
+		return regErrInternal
+	}
+}
+
+var errRegisterRequest = errors.New("decoding register request")
 
 // RegistrationHandler handles the actual registration process of a node.
 func (ns *noiseServer) RegistrationHandler(
@@ -772,7 +832,7 @@ func (ns *noiseServer) RegistrationHandler(
 
 		err := json.NewDecoder(req.Body).Decode(&regReq)
 		if err != nil {
-			return &regReq, regErr(err)
+			return &regReq, regErr(fmt.Errorf("%w: %w", errRegisterRequest, err), ns.machineKey)
 		}
 
 		resp, err = ns.headscale.handleRegister(req.Context(), regReq, ns.machineKey, ns.registerOptions()...)
@@ -785,7 +845,7 @@ func (ns *noiseServer) RegistrationHandler(
 				return &regReq, resp
 			}
 
-			return &regReq, regErr(err)
+			return &regReq, regErr(err, ns.machineKey)
 		}
 
 		return &regReq, resp

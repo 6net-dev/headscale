@@ -116,6 +116,11 @@ var ErrRegistryInteractiveRotation = errors.New(
 	"registry mode: a node key rotation must be presented with a pre-auth key",
 )
 
+// ErrRegistryNotRecorded is a registration, or a rotation, that the head did not
+// keep because the registry did not record it, and did not refuse it either.
+// What it wraps says why. It is for the log.
+var ErrRegistryNotRecorded = errors.New("the registry did not record the registration")
+
 // registryMode says whether this head is one Gentility is authoritative for.
 // A head with no registry.url installs no hook and is upstream headscale, so
 // none of the refusals above apply to it.
@@ -271,7 +276,7 @@ func registrationRefusal(err error) error {
 	case errors.Is(err, registry.ErrCompromised):
 		return fmt.Errorf("%w: %w", types.PAKError("authkey is bound to a different machine"), err)
 	default:
-		return fmt.Errorf("recording registration: %w", err)
+		return fmt.Errorf("%w: recording registration: %w", ErrRegistryNotRecorded, err)
 	}
 }
 
@@ -409,6 +414,6 @@ func rotationRefusal(err error) error {
 	case errors.Is(err, registry.ErrRefused):
 		return fmt.Errorf("%w: %w", types.PAKError("node key rotation refused by the registry"), err)
 	default:
-		return fmt.Errorf("recording node key rotation: %w", err)
+		return fmt.Errorf("%w: recording node key rotation: %w", ErrRegistryNotRecorded, err)
 	}
 }

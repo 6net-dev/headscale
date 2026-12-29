@@ -617,6 +617,11 @@ func scriptedRunner(t *testing.T, stream changeStream, cache *fakeWorldCache, de
 	return runner
 }
 
+// pass lets time go by on the fake clock of the bubble it is called in.
+func pass(d time.Duration) {
+	time.Sleep(d) //nolint:forbidigo // the clock is synctest's: nothing is waited for, and how long goes by is what is tested
+}
+
 // stays is that the stream is not asked for again in twice the time an early
 // attempt is made in, whatever happens meanwhile.
 func stays(t *testing.T, stream *scriptedStream, at int, meanwhile ...func()) {
@@ -627,7 +632,7 @@ func stays(t *testing.T, stream *scriptedStream, at int, meanwhile ...func()) {
 			do()
 		}
 
-		time.Sleep(2 * registryEarlySpread / 200)
+		pass(2 * registryEarlySpread / 200)
 	}
 
 	assert.Equal(t, at, stream.asked())
@@ -663,7 +668,7 @@ func TestRunnerKeepsTheEarlyAttemptUntilAReadIsAnswered(t *testing.T) {
 
 		run(t, scriptedRunner(t, stream, cache, 4*time.Second, time.Hour))
 
-		time.Sleep(4*time.Second + time.Millisecond)
+		pass(4*time.Second + time.Millisecond)
 		synctest.Wait()
 		require.Equal(t, 2, stream.asked(), "the first delay has run, and no read was answered")
 
@@ -712,7 +717,7 @@ func TestRunnerAsksEarlyOnceInAnOutage(t *testing.T) {
 		// attempt ends, so that it is the outage that holds here.
 		stream.during = func(attempt int) {
 			if attempt == 2 {
-				time.Sleep(2 * time.Hour)
+				pass(2 * time.Hour)
 			}
 		}
 
@@ -721,7 +726,7 @@ func TestRunnerAsksEarlyOnceInAnOutage(t *testing.T) {
 		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
 		cache.answer()
 		waitFor(t, "the early attempt", func() bool { return stream.asked() == 2 })
-		time.Sleep(2 * time.Hour)
+		pass(2 * time.Hour)
 
 		stays(t, stream, 2, cache.answer)
 	})
@@ -754,13 +759,13 @@ func TestRunnerTakesAnAnswerFromDuringTheAttempt(t *testing.T) {
 		stream.during = func(attempt int) {
 			if attempt == 1 {
 				cache.answer()
-				time.Sleep(10 * time.Second)
+				pass(10 * time.Second)
 			}
 		}
 
 		run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
 
-		time.Sleep(10*time.Second + registryEarlySpread + time.Millisecond)
+		pass(10*time.Second + registryEarlySpread + time.Millisecond)
 		synctest.Wait()
 		assert.Equal(t, 2, stream.asked())
 	})
@@ -785,12 +790,12 @@ func TestRunnerAsksEarlyAgainInTheNextOutage(t *testing.T) {
 
 				// A stream that had connected is asked for again when
 				// the delay has run, answers or no answers.
-				time.Sleep(up)
+				pass(up)
 
 				stream.end <- struct{}{}
 
 				stays(t, stream, 2, cache.answer)
-				time.Sleep(20 * time.Second)
+				pass(20 * time.Second)
 				synctest.Wait()
 				require.Equal(t, 3, stream.asked())
 
@@ -818,7 +823,7 @@ func TestRunnerGoesOnDoublingTheDelayAfterAnEarlyAttempt(t *testing.T) {
 
 		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
 		cache.answer()
-		time.Sleep(10 * time.Minute)
+		pass(10 * time.Minute)
 		synctest.Wait()
 
 		require.GreaterOrEqual(t, stream.asked(), 6)
@@ -853,7 +858,7 @@ func TestRunnerSpreadsEarlyAttempts(t *testing.T) {
 		}
 
 		run(t, scriptedRunner(t, stream, cache, delay, delay))
-		time.Sleep(max(delay, registryEarlySpread) + time.Millisecond)
+		pass(max(delay, registryEarlySpread) + time.Millisecond)
 		synctest.Wait()
 		require.Equal(t, 2, stream.asked())
 
@@ -911,15 +916,15 @@ func TestRunnerCutsOneDelayInEachBackoffMax(t *testing.T) {
 
 				run(t, scriptedRunner(t, stream, cache, delay, most))
 
-				for end := time.Now().Add(window); time.Now().Before(end); time.Sleep(125 * time.Millisecond) {
+				for end := time.Now().Add(window); time.Now().Before(end); pass(125 * time.Millisecond) {
 					go func() {
-						time.Sleep(tt.inFlight)
+						pass(tt.inFlight)
 						cache.answer()
 					}()
 				}
 
 				// The last reads are answered.
-				time.Sleep(tt.inFlight)
+				pass(tt.inFlight)
 				synctest.Wait()
 
 				var (
@@ -947,7 +952,7 @@ func TestRunnerCutsOneDelayInEachBackoffMax(t *testing.T) {
 
 					next := stream.askedAt(attempt + 1)
 					if next.Sub(stream.askedAt(attempt)) < wait/2 {
-						assert.ErrorIs(t, answer, errNothingAnswered)
+						require.ErrorIs(t, answer, errNothingAnswered)
 
 						if !cutAt.IsZero() {
 							assert.GreaterOrEqual(t, next.Sub(cutAt), most, "attempt %d", attempt+1)

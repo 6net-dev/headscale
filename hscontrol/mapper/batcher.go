@@ -203,6 +203,18 @@ func (b *Batcher) WorldsUnsaved() <-chan struct{} {
 	return b.mapper.worlds.unsaved
 }
 
+// WorldAnswered is signalled when the registry answers a read of a World (with
+// the World, or with its own word that there is none) while the change stream
+// is down. It is one buffered signal however many reads are answered. Nil
+// when this head has no registry.
+func (b *Batcher) WorldAnswered() <-chan struct{} {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return nil
+	}
+
+	return b.mapper.worlds.answered
+}
+
 // KeepWorlds drops what is held about every node that is not one of these and
 // that the head holds no World for.
 func (b *Batcher) KeepWorlds(nodes []types.NodeID) {

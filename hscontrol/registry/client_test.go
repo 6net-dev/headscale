@@ -870,8 +870,17 @@ func TestTheClientAsksBeforeEveryCallThatIsNotARead(t *testing.T) {
 	require.NoError(t, client.Rotate(t.Context(), Rotation{}))
 	assert.Equal(t, 2, asked)
 
-	require.NoError(t, client.Changes(t.Context(), cursor(1), ChangeHandler{}))
+	said := 0
+	handler := ChangeHandler{Asked: func() {
+		said++
+
+		assert.Equal(t, 3, asked, "said once the call is admitted")
+		assert.Len(t, sent, 2, "and before it is sent")
+	}}
+
+	require.NoError(t, client.Changes(t.Context(), cursor(1), handler))
 	assert.Equal(t, 3, asked)
+	assert.Equal(t, 1, said)
 
 	_, err = client.World(t.Context(), "3")
 	require.ErrorIs(t, err, ErrUnknownNode)
@@ -887,9 +896,10 @@ func TestTheClientAsksBeforeEveryCallThatIsNotARead(t *testing.T) {
 	_, err = client.Register(t.Context(), Registration{})
 	require.ErrorIs(t, err, ErrBusy)
 	require.ErrorIs(t, client.Rotate(t.Context(), Rotation{}), ErrBusy)
-	require.ErrorIs(t, client.Changes(t.Context(), cursor(1), ChangeHandler{}), ErrBusy)
+	require.ErrorIs(t, client.Changes(t.Context(), cursor(1), handler), ErrBusy)
 
 	assert.Equal(t, 6, asked)
+	assert.Equal(t, 1, said, "a call that is not made is not said")
 	assert.Empty(t, sent)
 }
 

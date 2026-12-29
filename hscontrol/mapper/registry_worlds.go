@@ -497,6 +497,11 @@ type worldStore struct {
 	// changed, for the runner to write the cache file.
 	unsaved chan struct{}
 
+	// answered is signalled when the registry answers a read while the
+	// change stream is down: the registry is there, whatever the stream's
+	// last attempt met. See [Batcher.WorldAnswered].
+	answered chan struct{}
+
 	// removed deletes a node the registry says is removed. It is called
 	// with no lock held.
 	removed func(nodeID types.NodeID)
@@ -506,15 +511,16 @@ type worldStore struct {
 
 func newWorldStore(source worldSource) *worldStore {
 	s := &worldStore{
-		source:  source,
-		now:     time.Now,
-		ttl:     defaultWorldTTL,
-		audit:   types.DefaultRegistryAuditInterval,
-		grace:   types.DefaultRegistryRefusedWorldGrace,
-		slots:   make(chan struct{}, worldReaders),
-		entries: make(map[types.NodeID]*worldEntry),
-		unsaved: make(chan struct{}, 1),
-		sleep:   sleepFor,
+		source:   source,
+		now:      time.Now,
+		ttl:      defaultWorldTTL,
+		audit:    types.DefaultRegistryAuditInterval,
+		grace:    types.DefaultRegistryRefusedWorldGrace,
+		slots:    make(chan struct{}, worldReaders),
+		entries:  make(map[types.NodeID]*worldEntry),
+		unsaved:  make(chan struct{}, 1),
+		answered: make(chan struct{}, 1),
+		sleep:    sleepFor,
 	}
 	s.budget(types.DefaultRegistryReadBurst, types.DefaultRegistryReadRate)
 
@@ -958,6 +964,16 @@ func (s *worldStore) heard(result readResult, now time.Time) bool {
 
 		s.refusing = false
 		s.heardOther()
+
+		// With the stream down a read answered is the registry being
+		// back, and whoever follows the stream is told. It never
+		// waits: one signal says it.
+		if !s.feedUp {
+			select {
+			case s.answered <- struct{}{}:
+			default:
+			}
+		}
 
 		return false
 	case readRefused:

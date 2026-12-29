@@ -33,6 +33,11 @@ const (
 	// Gentility restarting is not being hammered by every head at once.
 	registryReconnectMax = 60 * time.Second
 
+	// registryEarlySpread is the most that an attempt made before its delay
+	// has run is held back, so that heads which lost one registry do not
+	// all ask for the stream at the moment it answers them.
+	registryEarlySpread = time.Second
+
 	// registrySaveInterval throttles the cache file. The cursor moves once
 	// per change, and a Gentility rendering a busy installation would
 	// otherwise have every head writing its state volume per event.
@@ -108,6 +113,10 @@ type worldCache interface {
 	// WorldsUnsaved is signalled when what SnapshotWorlds answers has
 	// changed without an event: a read landed, a node was closed.
 	WorldsUnsaved() <-chan struct{}
+
+	// WorldAnswered is signalled when the registry answers a read of a
+	// World while the stream is down.
+	WorldAnswered() <-chan struct{}
 
 	// KeepWorlds drops what is held about every node that is not one of
 	// these and that the cache holds no World for.
@@ -262,10 +271,21 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.save()
 	}()
 
+	// The attempt made before its delay has run: see
+	// [registryRunner.pause]. early is whether this outage has had its one,
+	// and earlyAt when the last was made, in whichever outage.
+	answered := r.worlds.WorldAnswered()
+	early := false
+
+	var earlyAt time.Time
+
 	for ctx.Err() == nil {
 		connected := false
 
 		err := r.stream.Changes(ctx, r.cursor, registry.ChangeHandler{
+			// A read answered before the request could go out says
+			// nothing about what the request will meet.
+			Asked: func() { drain(answered) },
 			Connected: func() error {
 				connected = true
 
@@ -321,6 +341,7 @@ func (r *registryRunner) run(ctx context.Context) {
 			// The connection worked; whatever ended it, the next
 			// attempt starts from the shortest wait again.
 			wait = r.backoff
+			early = false
 		}
 
 		if errors.Is(err, registry.ErrBehindHorizon) {
@@ -343,11 +364,37 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.report(err)
 		r.refusal(err, connected)
 
-		if !r.pause(ctx, jitter(wait)) {
+		// One attempt in an outage may be made before its delay has
+		// run, only when this one was not refused, and never within
+		// backoffMax of the last such attempt: an outage ends when the
+		// stream connects, and a stream that connects and ends over
+		// and over is an outage each time.
+		var cut <-chan struct{}
+		if !early && time.Since(earlyAt) >= r.backoffMax && feedUnanswered(err, connected) {
+			cut = answered
+		}
+
+		went, short := r.pause(ctx, jitter(wait), cut)
+		if !went {
 			return
 		}
 
+		if short {
+			early = true
+			earlyAt = time.Now()
+
+			log.Info().Msg("the registry answered a read; asking for the change stream again before the delay has run")
+		}
+
 		wait = min(wait*2, r.backoffMax)
+	}
+}
+
+// drain takes a signal that is waiting, if one is.
+func drain(signal <-chan struct{}) {
+	select {
+	case <-signal:
+	default:
 	}
 }
 
@@ -724,6 +771,18 @@ func feedRefused(err error) bool {
 		errors.As(err, &status)
 }
 
+// feedUnanswered says whether an attempt at the stream ended with no HTTP status
+// to go by: no connection, a time-out before the headers, a failed TLS
+// handshake, a reply that is not HTTP, redirects that lead nowhere. A status
+// other than 200 is a refusal and is not that, and neither is this head
+// declining to ask because its budget was spent.
+func feedUnanswered(err error, connected bool) bool {
+	return err != nil && !connected && !feedRefused(err) &&
+		!errors.Is(err, registry.ErrBehindHorizon) &&
+		!errors.Is(err, registry.ErrInvalidRequest) &&
+		!errors.Is(err, registry.ErrBusy)
+}
+
 // refusal notes whether the registry is refusing the stream.
 //
 // # A refused stream is said out loud
@@ -781,16 +840,43 @@ func (r *registryRunner) refusalDue() (time.Duration, bool) {
 
 // pause waits out the reconnect delay, and says a refusal that falls due
 // inside it rather than when the next attempt happens to be made: the delay
-// grows to a minute, and the line would be late by as much.
-func (r *registryRunner) pause(ctx context.Context, d time.Duration) bool {
+// grows to a minute, and the line would be late by as much. It answers false
+// when the head is stopping, and whether the wait was cut short.
+//
+// # The attempt made before its delay has run
+//
+// A read the registry answers says that the registry can be reached, and cut is
+// how the runner hears of one. The delay ends there, and the stream is asked
+// for after a wait of up to [registryEarlySpread], or when the delay would have
+// run out if that is sooner.
+//
+// The caller hands cut over once in an outage, and only when the attempt was
+// not refused; until an answer uses it, it is handed over again after each
+// attempt that was not. It is nil otherwise, and after a stream that had
+// connected. At most one delay is cut in each
+// backoffMax, whatever the registry does, and every other delay is as long as
+// it would have been: one that follows an early attempt is doubled from the
+// one that was cut.
+func (r *registryRunner) pause(ctx context.Context, d time.Duration, cut <-chan struct{}) (bool, bool) {
 	for {
 		due, refused := r.refusalDue()
 		if !refused || due >= d {
-			return sleep(ctx, d)
+			began := time.Now()
+
+			went, short := sleep(ctx, d, cut)
+			if !short {
+				return went, false
+			}
+
+			went, _ = sleep(ctx, min(jitter(registryEarlySpread), d-time.Since(began)), nil)
+
+			return went, true
 		}
 
-		if !sleep(ctx, due) {
-			return false
+		// A refusal is being counted, so the attempt was refused and
+		// there is no cut.
+		if went, _ := sleep(ctx, due, nil); !went {
+			return false, false
 		}
 
 		d -= due
@@ -816,15 +902,17 @@ func jitter(d time.Duration) time.Duration {
 }
 
 // sleep waits, and answers whether the wait finished rather than the process
-// shutting down.
-func sleep(ctx context.Context, d time.Duration) bool {
+// shutting down, and whether cut ended it early. A nil cut ends nothing.
+func sleep(ctx context.Context, d time.Duration, cut <-chan struct{}) (bool, bool) {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 
 	select {
 	case <-timer.C:
-		return true
+		return true, false
+	case <-cut:
+		return true, true
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 }

@@ -112,6 +112,24 @@ What makes the head read is the change stream:
   answered is therefore a minute behind with up to 480 nodes, and one round of
   all its nodes behind with more. One whose reads are not answered either
   serves what it last held, for as long as that lasts.
+- **The stream has ended, or an attempt at it failed.** The head asks for it
+  again after a delay that doubles from three seconds to a minute, and is three
+  seconds again once the stream has connected. A read of a World that the
+  registry answers cuts the delay after an attempt that failed, once in an
+  outage and only when the attempt was not refused: the stream is then asked
+  for within a second. The delay after a stream that had connected is not cut.
+  An outage ends when the stream connects.
+  - **The bound.** Whatever the registry does, at most one delay is cut in any
+    minute, and every other delay is as long as it would have been.
+  - **An answered read** is one answered with the node's World, with a 404 that
+    says `removed` or `unknown_node`, or with a 409, since the stream's last
+    request could go out. A refusal, an error and a 200 that is not the node's
+    World are not; nor is the answer to a registration or a key rotation.
+  - **A refused attempt** is one answered, once redirects are followed, with
+    any HTTP status but 200, or one the head did not make because its budget
+    was spent. A proxy that answers 502 or 503 while the registry is away is
+    therefore a refusal, and behind one no delay is cut. (A 410 for a cursor
+    is followed at once by a request without the cursor.)
 - **Once an hour** (`registry.audit_interval`) each World is read again
   whatever the stream said. A difference no event announces within thirty
   seconds is an event the stream lost: it is applied, logged at **Error** and

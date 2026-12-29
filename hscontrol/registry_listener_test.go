@@ -324,7 +324,11 @@ type fakeWorldCache struct {
 	refused     map[types.NodeID]mapper.WorldRefusal
 	loadedMarks mapper.WorldMarks
 	unsaved     chan struct{}
+	answered    chan struct{}
 	kept        []types.NodeID
+
+	// up is whether it was last told that the stream is connected.
+	up bool
 
 	// lines is how many of the stream's lines it has been told of.
 	lines int
@@ -335,9 +339,10 @@ type fakeWorldCache struct {
 
 func newFakeWorldCache() *fakeWorldCache {
 	return &fakeWorldCache{
-		worlds:  map[types.NodeID]*registry.World{},
-		changes: make(chan worldChange, 32),
-		unsaved: make(chan struct{}, 1),
+		worlds:   map[types.NodeID]*registry.World{},
+		changes:  make(chan worldChange, 32),
+		unsaved:  make(chan struct{}, 1),
+		answered: make(chan struct{}, 1),
 	}
 }
 
@@ -374,6 +379,8 @@ func (f *fakeWorldCache) FeedConnected(connected bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.up = connected
+
 	if connected {
 		f.steps = append(f.steps, "feed up")
 	} else {
@@ -396,6 +403,8 @@ func (f *fakeWorldCache) SnapshotWorlds() (map[types.NodeID]*registry.World, map
 }
 
 func (f *fakeWorldCache) WorldsUnsaved() <-chan struct{} { return f.unsaved }
+
+func (f *fakeWorldCache) WorldAnswered() <-chan struct{} { return f.answered }
 
 func (f *fakeWorldCache) KeepWorlds(nodes []types.NodeID) {
 	f.mu.Lock()

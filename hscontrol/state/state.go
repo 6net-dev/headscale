@@ -201,6 +201,10 @@ type State struct {
 	// then both call sites are upstream headscale unchanged. Installed once
 	// at boot by [State.SetRegistryHook].
 	registry RegistryHook
+
+	// unanswered counts the re-registrations let through for a node that
+	// was never heard from. See [pakReregisterUnanswered].
+	unanswered unansweredReregistrations
 }
 
 // lockRegistration serialises registration for a single machine key and
@@ -1982,7 +1986,11 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		// A retry after a registration the head KEPT costs no id: the
 		// client's next attempt takes the re-registration branch in
 		// [State.HandleNodeFromPreAuthKey], finds the node by machine
-		// key, allocates nothing and reports nothing.
+		// key, allocates nothing and reports nothing. That is a retry
+		// under the same node key. The client makes a new one for
+		// every login it tries, so a retry after an answer that was
+		// lost is a rotation, reported as one: see
+		// [pakReregisterUnanswered].
 		//
 		// A retry after one it did NOT keep — a 200 whose response was
 		// lost, or a commit that failed after this returned — is a
@@ -2535,7 +2543,26 @@ func (s *State) HandleNodeFromPreAuthKey(
 		// New node or NodeKey rotation: require valid auth key.
 		err = pak.Validate()
 		if err != nil {
-			return types.NodeView{}, change.Change{}, err
+			// But for the machine whose registration the head kept
+			// and never heard from again: it may take a new node key
+			// with the key that made its node, a few times. It is
+			// counted before anything is written, so one that fails
+			// further on is counted too.
+			unanswered := existsSameUser && pakReregisterUnanswered(
+				existingNodeSameUser, pak, regReq.NodeKey, time.Now(),
+			)
+			if !unanswered || !s.unanswered.take(existingNodeSameUser.ID()) {
+				return types.NodeView{}, change.Change{}, err
+			}
+
+			log.Info().
+				Caller().
+				Uint64(zf.NodeID, existingNodeSameUser.ID().Uint64()).
+				Str(zf.MachineKey, machineKey.ShortString()).
+				Str(zf.NodeKeyExisting, existingNodeSameUser.NodeKey().ShortString()).
+				Str(zf.NodeKeyRequest, regReq.NodeKey.ShortString()).
+				Uint64(zf.AuthKeyID, pak.ID).
+				Msg("Node not heard from since it registered takes a new NodeKey with the key that made it")
 		}
 	}
 

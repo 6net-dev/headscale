@@ -383,6 +383,29 @@ computing the removed set per recipient at build time — which is what the
 registry rewrite does — and putting it in `tailcfg.MapResponse.PeersRemoved`, a
 different struct that nothing treats as a deletion.
 
+## A registration the device did not hear answered
+
+The head writes a registration and then answers it, and the answer may not
+arrive. The head then holds a node and a spent key, and the device holds
+nothing it can use: the client makes a new node key for every login it tries, so
+its next attempt is the same machine with the same key under a node key the head
+has not seen. Upstream headscale refuses that as a key already used, and the
+device cannot register until the node is removed.
+
+This head lets it through. The node is given the new node key, which is recorded
+with the registry as a rotation, and keeps its id, its addresses, its owner and
+its tags. All of these must hold:
+
+- the key is the one that made this node, and has not expired or been deleted;
+- the node has not expired;
+- nothing has been heard from the node: no map request of its has been stored,
+  and no map session has been opened for it since the head started;
+- the node has been let through fewer than three times since the head started.
+
+Anything else is refused as it is on upstream, and a node that has connected
+rotates its node key with a valid key. A rotation the registry does not record
+leaves the node under the node key it had, and is one of the three.
+
 ## The computer listener
 
 A proxy can give computers a listener of their own to reach the head on. It

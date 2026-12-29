@@ -537,7 +537,9 @@ func (s *scriptedStream) Changes(ctx context.Context, _ *int64, h registry.Chang
 		s.admitting(attempt)
 	}
 
-	h.Asked()
+	if h.Asked != nil {
+		h.Asked()
+	}
 
 	if s.during != nil {
 		s.during(attempt)
@@ -674,7 +676,8 @@ func TestRunnerKeepsTheEarlyAttemptUntilAReadIsAnswered(t *testing.T) {
 }
 
 // A refused attempt is followed when its delay has run and not before, however
-// many reads are answered, and so is one this head did not make.
+// many reads are answered, and so is one this head did not make. The delay is
+// under [registryRefusedAfter], so that it is waited in one piece.
 func TestRunnerWaitsOutTheDelayWhenTheStreamWasRefused(t *testing.T) {
 	for name, err := range map[string]error{
 		"429":                     registry.ErrRateLimited,
@@ -689,7 +692,7 @@ func TestRunnerWaitsOutTheDelayWhenTheStreamWasRefused(t *testing.T) {
 				stream := newScriptedStream(err)
 				cache := newFakeWorldCache()
 
-				run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
+				run(t, scriptedRunner(t, stream, cache, registryRefusedAfter/2, time.Hour))
 
 				waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
 				stays(t, stream, 1, cache.answer)

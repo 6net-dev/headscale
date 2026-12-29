@@ -401,6 +401,9 @@ func (c *Client) Rotate(ctx context.Context, rot Rotation) error {
 
 // ChangeHandler is what a caller does with the stream.
 //
+// Asked is called once the call has been admitted ([WithAdmission]) and before
+// its request is sent, and not at all for a call that is not made.
+//
 // Connected is called once each time the stream opens, BEFORE any event.
 // The caller hands over an owed recovery sweep here; ordinary cursor resumes
 // need no sweep. It must not wait for the sweep: nothing is read past it.
@@ -410,10 +413,11 @@ func (c *Client) Rotate(ctx context.Context, rot Rotation) error {
 // before whatever the line carries is acted on: it is the registry saying it
 // is there.
 //
-// All three are called on the goroutine that called [Client.Changes], so none
+// All four are called on the goroutine that called [Client.Changes], so none
 // needs a lock of its own and none may block for long: a slow handler is
 // backpressure on the stream.
 type ChangeHandler struct {
+	Asked     func()
 	Connected func() error
 	Changed   func(Change) error
 	Line      func()
@@ -459,6 +463,10 @@ func (c *Client) Changes(ctx context.Context, since *int64, h ChangeHandler) err
 	err := c.admitted(ctx)
 	if err != nil {
 		return err
+	}
+
+	if h.Asked != nil {
+		h.Asked()
 	}
 
 	// The stream's own context, so the idle watchdog has something to

@@ -33,6 +33,11 @@ const (
 	// Gentility restarting is not being hammered by every head at once.
 	registryReconnectMax = 60 * time.Second
 
+	// registryEarlySpread is the most that an attempt made before its delay
+	// has run is held back, so that heads which lost one registry do not
+	// all ask for the stream at the moment it answers them.
+	registryEarlySpread = time.Second
+
 	// registrySaveInterval throttles the cache file. The cursor moves once
 	// per change, and a Gentility rendering a busy installation would
 	// otherwise have every head writing its state volume per event.
@@ -266,19 +271,21 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.save()
 	}()
 
-	// answered and early are the reconnect that does not wait: see
-	// [registryRunner.pause].
+	// The attempt made before its delay has run: see
+	// [registryRunner.pause]. early is whether this outage has had its one,
+	// and earlyAt when the last was made, in whichever outage.
 	answered := r.worlds.WorldAnswered()
 	early := false
+
+	var earlyAt time.Time
 
 	for ctx.Err() == nil {
 		connected := false
 
-		// A read answered before this attempt says nothing about what
-		// the attempt will meet.
-		drain(answered)
-
 		err := r.stream.Changes(ctx, r.cursor, registry.ChangeHandler{
+			// A read answered before the request could go out says
+			// nothing about what the request will meet.
+			Asked: func() { drain(answered) },
 			Connected: func() error {
 				connected = true
 
@@ -357,10 +364,13 @@ func (r *registryRunner) run(ctx context.Context) {
 		r.report(err)
 		r.refusal(err, connected)
 
-		// One attempt in each outage may be made without waiting the
-		// delay out, and only when nothing answered this one.
+		// One attempt in an outage may be made before its delay has
+		// run, only when this one was not refused, and never within
+		// backoffMax of the last such attempt: an outage ends when the
+		// stream connects, and a stream that connects and ends over
+		// and over is an outage each time.
 		var cut <-chan struct{}
-		if !early && feedUnanswered(err, connected) {
+		if !early && time.Since(earlyAt) >= r.backoffMax && feedUnanswered(err, connected) {
 			cut = answered
 		}
 
@@ -371,8 +381,9 @@ func (r *registryRunner) run(ctx context.Context) {
 
 		if short {
 			early = true
+			earlyAt = time.Now()
 
-			log.Info().Msg("the registry answered a read; asking for the change stream again without waiting")
+			log.Info().Msg("the registry answered a read; asking for the change stream again before the delay has run")
 		}
 
 		wait = min(wait*2, r.backoffMax)
@@ -760,9 +771,11 @@ func feedRefused(err error) bool {
 		errors.As(err, &status)
 }
 
-// feedUnanswered says whether an attempt at the stream met nothing at all: no
-// connection, or one that gave no response. An answer of any kind is not that,
-// and neither is this head declining to ask because its budget was spent.
+// feedUnanswered says whether an attempt at the stream ended with no HTTP status
+// to go by: no connection, a time-out before the headers, a failed TLS
+// handshake, a reply that is not HTTP, redirects that lead nowhere. A status
+// other than 200 is a refusal and is not that, and neither is this head
+// declining to ask because its budget was spent.
 func feedUnanswered(err error, connected bool) bool {
 	return err != nil && !connected && !feedRefused(err) &&
 		!errors.Is(err, registry.ErrBehindHorizon) &&
@@ -830,31 +843,39 @@ func (r *registryRunner) refusalDue() (time.Duration, bool) {
 // grows to a minute, and the line would be late by as much. It answers false
 // when the head is stopping, and whether the wait was cut short.
 //
-// # The reconnect that does not wait
+// # The attempt made before its delay has run
 //
-// The delay grows to a minute so that a registry coming back is not met by
-// every attempt it missed. But with the stream down the head hears of a change
-// only when it reads the node again, once a minute, so a change made just
-// after the registry came back could wait most of a minute for whichever of
-// the two came first. A read the registry answers is the registry being back,
-// and cut is how the runner hears of one: the wait ends there and the stream
-// is asked for at once.
+// A read the registry answers says that the registry can be reached, and cut is
+// how the runner hears of one. The delay ends there, and the stream is asked
+// for after a wait of up to [registryEarlySpread], or when the delay would have
+// run out if that is sooner.
 //
-// cut is nil unless the last attempt met nothing at all, and the caller hands
-// it over once in an outage. A registry that answered the attempt with a
-// refusal is there and has said no; asking it again each time it answers a
-// read would be asking for the stream at the rate the head reads, which is
-// what the delay is for. One early attempt that fails leaves the delay as it
-// was.
+// The caller hands cut over once in an outage, and only when the attempt was
+// not refused; until an answer uses it, it is handed over again after each
+// attempt that was not. It is nil otherwise. At most one delay is cut in each
+// backoffMax, whatever the registry does, and every other delay is as long as
+// it would have been: one that follows an early attempt is doubled from the
+// one that was cut.
 func (r *registryRunner) pause(ctx context.Context, d time.Duration, cut <-chan struct{}) (bool, bool) {
 	for {
 		due, refused := r.refusalDue()
 		if !refused || due >= d {
-			return sleep(ctx, d, cut)
+			began := time.Now()
+
+			went, short := sleep(ctx, d, cut)
+			if !short {
+				return went, false
+			}
+
+			went, _ = sleep(ctx, min(jitter(registryEarlySpread), d-time.Since(began)), nil)
+
+			return went, true
 		}
 
-		if went, short := sleep(ctx, due, cut); !went || short {
-			return went, short
+		// A refusal is being counted, so the attempt was refused and
+		// there is no cut.
+		if went, _ := sleep(ctx, due, nil); !went {
+			return false, false
 		}
 
 		d -= due

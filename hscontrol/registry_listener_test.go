@@ -327,6 +327,9 @@ type fakeWorldCache struct {
 	answered    chan struct{}
 	kept        []types.NodeID
 
+	// up is whether it was last told that the stream is connected.
+	up bool
+
 	// lines is how many of the stream's lines it has been told of.
 	lines int
 
@@ -375,6 +378,8 @@ func (f *fakeWorldCache) FeedLine() {
 func (f *fakeWorldCache) FeedConnected(connected bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	f.up = connected
 
 	if connected {
 		f.steps = append(f.steps, "feed up")

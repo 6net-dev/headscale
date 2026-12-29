@@ -112,14 +112,22 @@ What makes the head read is the change stream:
   answered is therefore a minute behind with up to 480 nodes, and one round of
   all its nodes behind with more. One whose reads are not answered either
   serves what it last held, for as long as that lasts.
-- **The stream comes back.** After a failed attempt the head asks for the
-  stream again after a delay that doubles from three seconds to a minute. The
-  delay is cut when the registry answers a read: if the last attempt at the
-  stream met nothing at all (no connection, no response), the stream is asked
-  for at once, one time in each outage. An attempt the registry answered with
-  a refusal is not followed early; the delay stands. What this means for a
-  change made while the stream is down is under
-  [A read the registry refuses](#a-read-the-registry-refuses), below.
+- **The stream has ended, or an attempt at it failed.** The head asks for it
+  again after a delay that doubles from three seconds to a minute, and is three
+  seconds again once the stream has connected. A read of a World that the
+  registry answers cuts the delay, once in an outage and only when the last
+  attempt was not refused: the stream is then asked for within a second. An
+  outage ends when the stream connects.
+  - **The bound.** Whatever the registry does, at most one delay is cut in any
+    minute, and every other delay is as long as it would have been.
+  - **An answered read** is one answered with the node's World, with a 404 that
+    says `removed` or `unknown_node`, or with a 409, since the stream's last
+    request could go out. A refusal, an error and a 200 that is not the node's
+    World are not; nor is the answer to a registration or a key rotation.
+  - **A refused attempt** is one answered with any HTTP status but 200, or one
+    the head did not make because its budget was spent. A proxy that answers
+    502 or 503 while the registry is away is therefore a refusal, and behind
+    one no delay is cut.
 - **Once an hour** (`registry.audit_interval`) each World is read again
   whatever the stream said. A difference no event announces within thirty
   seconds is an event the stream lost: it is applied, logged at **Error** and
@@ -345,10 +353,9 @@ So for an operator:
   is read within seconds of its return, ahead of everything else. A change
   made while the stream is down is picked up within a minute of the registry
   answering again: the stream is asked for again at intervals that grow to a
-  minute, or as soon as a read is answered, each World is read again once it is
-  a minute old while the stream is down, and whichever of the two comes first
-  carries the change. (With more than 480 nodes the once-a-minute reads take a
-  round of all of them.)
+  minute, each World is read again once it is a minute old while the stream is
+  down, and whichever of the two comes first carries the change. (With more
+  than 480 nodes the once-a-minute reads take a round of all of them.)
 - **A registry that is up and refuses one node's read** while it answers
   others closes that node, and no other, thirty seconds after it began
   refusing, and opens it again when the read is answered.

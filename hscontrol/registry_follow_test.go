@@ -12,7 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/mapper"
@@ -477,37 +479,88 @@ func TestTheHeadDeletesANodeTheStreamSaysIsRemoved(t *testing.T) {
 }
 
 // scriptedStream is a change stream that ends each attempt as it is told to:
-// with an error at once, or, for a nil, by connecting and staying until the
-// head stops or the test ends it.
+// with an error, or, for a nil, by connecting and staying until the head stops
+// or the test ends it. It asks in the order the client does: the call waits to
+// be admitted, is said to be going out, and is answered.
 type scriptedStream struct {
+	answers func(attempt int) error
+
+	// admitting is what happens while an attempt waits to be admitted, and
+	// during what happens once it has gone out. Nil for nothing.
+	admitting func(attempt int)
+	during    func(attempt int)
+
 	mu       sync.Mutex
-	script   []error
 	attempts []time.Time
 	end      chan struct{}
 }
 
+var (
+	// errNothingAnswered is an attempt that got no HTTP status: what a
+	// connection refused is to the runner.
+	errNothingAnswered = errors.New("dial tcp: connection refused")
+
+	// errEndsAtOnce and errEndsAfterAnEvent have an attempt connect and end,
+	// the second with an event, which gives the head a cursor.
+	errEndsAtOnce       = errors.New("connects and ends")
+	errEndsAfterAnEvent = errors.New("connects, sends an event and ends")
+)
+
+// newScriptedStream answers the first attempts as the script says and every
+// one after them with a stream that stays.
 func newScriptedStream(script ...error) *scriptedStream {
-	return &scriptedStream{script: script, end: make(chan struct{}, 1)}
+	return streamThat(func(attempt int) error {
+		if attempt <= len(script) {
+			return script[attempt-1]
+		}
+
+		return nil
+	})
+}
+
+// repeatingStream answers with the script over and over.
+func repeatingStream(script ...error) *scriptedStream {
+	return streamThat(func(attempt int) error { return script[(attempt-1)%len(script)] })
+}
+
+func streamThat(answers func(attempt int) error) *scriptedStream {
+	return &scriptedStream{answers: answers, end: make(chan struct{}, 1)}
 }
 
 func (s *scriptedStream) Changes(ctx context.Context, _ *int64, h registry.ChangeHandler) error {
 	s.mu.Lock()
-	attempt := len(s.attempts)
 	s.attempts = append(s.attempts, time.Now())
-
-	var err error
-	if attempt < len(s.script) {
-		err = s.script[attempt]
-	}
+	attempt := len(s.attempts)
 	s.mu.Unlock()
 
+	if s.admitting != nil {
+		s.admitting(attempt)
+	}
+
+	h.Asked()
+
+	if s.during != nil {
+		s.during(attempt)
+	}
+
+	answer := s.answers(attempt)
+
+	stays := answer == nil
+	if !stays && !errors.Is(answer, errEndsAtOnce) && !errors.Is(answer, errEndsAfterAnEvent) {
+		return answer
+	}
+
+	err := h.Connected()
 	if err != nil {
 		return err
 	}
 
-	err = h.Connected()
-	if err != nil {
-		return err
+	if errors.Is(answer, errEndsAfterAnEvent) {
+		return h.Changed(registry.Change{Seq: int64(attempt)})
+	}
+
+	if !stays {
+		return nil
 	}
 
 	select {
@@ -532,70 +585,96 @@ func (s *scriptedStream) askedAt(attempt int) time.Time {
 	return s.attempts[attempt-1]
 }
 
-// errNothingAnswered is an attempt at the stream that met nothing: what a
-// connection refused is to the runner.
-var errNothingAnswered = errors.New("dial tcp: connection refused")
-
-// answer says, as the cache does, that the registry answered a read.
+// answer says, as the cache does, that the registry answered a read: nothing
+// with the stream up, and one signal however many are answered.
 func (f *fakeWorldCache) answer() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if f.up {
+		return
+	}
+
 	select {
 	case f.answered <- struct{}{}:
 	default:
 	}
 }
 
-// slowRunner is a runner whose reconnect delay no test waits out: a second
-// attempt can only be the one that does not wait.
-func slowRunner(t *testing.T, stream changeStream, cache *fakeWorldCache) *registryRunner {
+// scriptedRunner is a runner on a scripted stream, with a delay and the most it
+// grows to. It is for a test on a fake clock, and does not write its file as it
+// goes.
+func scriptedRunner(t *testing.T, stream changeStream, cache *fakeWorldCache, delay, most time.Duration) *registryRunner {
 	t.Helper()
 
 	runner := newRegistryRunner(stream, cache, filepath.Join(t.TempDir(), "cache.json"))
-	runner.backoff = time.Hour
-	runner.backoffMax = time.Hour
-	runner.saveEvery = 0
+	runner.backoff = delay
+	runner.backoffMax = most
+	runner.saveEvery = 1000 * time.Hour
 
 	return runner
 }
 
-// stays is that the stream is not asked for again in a while a cut wait would
-// have ended well inside, whatever happens meanwhile.
+// stays is that the stream is not asked for again in twice the time an early
+// attempt is made in, whatever happens meanwhile.
 func stays(t *testing.T, stream *scriptedStream, at int, meanwhile ...func()) {
 	t.Helper()
 
-	assert.Never(t, func() bool {
+	for range 200 {
 		for _, do := range meanwhile {
 			do()
 		}
 
-		return stream.asked() != at
-	}, 300*time.Millisecond, 10*time.Millisecond)
+		time.Sleep(2 * registryEarlySpread / 200)
+	}
+
+	assert.Equal(t, at, stream.asked())
 }
 
-// The registry was away: the stream's attempt met nothing, and the next is an
-// hour off. A read is answered, so the registry is back, and the stream is
-// asked for at once.
+// An attempt is not refused, and the next is an hour off. A read is answered,
+// and the stream is asked for within a second.
 func TestRunnerAsksForTheStreamAgainWhenAReadIsAnswered(t *testing.T) {
-	logs := followLogs(t)
-	stream := newScriptedStream(errNothingAnswered, nil)
-	cache := newFakeWorldCache()
+	synctest.Test(t, func(t *testing.T) {
+		logs := followLogs(t)
+		stream := newScriptedStream(errNothingAnswered)
+		cache := newFakeWorldCache()
 
-	run(t, slowRunner(t, stream, cache))
+		run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
 
-	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
-	stays(t, stream, 1)
+		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+		stays(t, stream, 1)
 
-	cache.answer()
+		cache.answer()
 
-	waitFor(t, "the attempt that does not wait", func() bool { return stream.asked() == 2 })
-	waitFor(t, "it to be said", func() bool {
-		return strings.Contains(logs.String(), "asking for the change stream again without waiting")
+		waitFor(t, "the early attempt", func() bool { return stream.asked() == 2 })
+		assert.Contains(t, logs.String(), "asking for the change stream again before the delay has run")
 	})
 }
 
-// A registry that answered the attempt, with a refusal, is there and has said
-// no. However many reads it answers, the stream is asked for when the delay
-// has run and not before: otherwise the head would ask for the stream as
-// often as it reads. The same when it was this head that declined to ask.
+// The registry is away for longer than the first delay. The early attempt is
+// there until an answer uses it: attempts that go by with no read answered do
+// not.
+func TestRunnerKeepsTheEarlyAttemptUntilAReadIsAnswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newScriptedStream(errNothingAnswered, errNothingAnswered)
+		cache := newFakeWorldCache()
+
+		run(t, scriptedRunner(t, stream, cache, 4*time.Second, time.Hour))
+
+		time.Sleep(4*time.Second + time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, stream.asked(), "the first delay has run, and no read was answered")
+
+		answeredAt := time.Now()
+
+		cache.answer()
+		waitFor(t, "the early attempt", func() bool { return stream.asked() == 3 })
+		assert.LessOrEqual(t, stream.askedAt(3).Sub(answeredAt), registryEarlySpread)
+	})
+}
+
+// A refused attempt is followed when its delay has run and not before, however
+// many reads are answered, and so is one this head did not make.
 func TestRunnerWaitsOutTheDelayWhenTheStreamWasRefused(t *testing.T) {
 	for name, err := range map[string]error{
 		"429":                     registry.ErrRateLimited,
@@ -606,78 +685,313 @@ func TestRunnerWaitsOutTheDelayWhenTheStreamWasRefused(t *testing.T) {
 		"the head's budget spent": registry.ErrBusy,
 	} {
 		t.Run(name, func(t *testing.T) {
-			stream := newScriptedStream(err, nil)
-			cache := newFakeWorldCache()
+			synctest.Test(t, func(t *testing.T) {
+				stream := newScriptedStream(err)
+				cache := newFakeWorldCache()
 
-			run(t, slowRunner(t, stream, cache))
+				run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
 
-			waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
-
-			stays(t, stream, 1, cache.answer)
+				waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+				stays(t, stream, 1, cache.answer)
+			})
 		})
 	}
 }
 
-// One attempt in an outage does not wait. It meets nothing either, and from
-// there the delay stands whatever is answered: a registry that answers reads
-// and gives no stream is asked for the stream once, not once a read.
+// One attempt in an outage is early. When it is not answered either, the delay
+// stands whatever reads are answered.
 func TestRunnerAsksEarlyOnceInAnOutage(t *testing.T) {
-	stream := newScriptedStream(errNothingAnswered, errNothingAnswered, nil)
-	cache := newFakeWorldCache()
+	synctest.Test(t, func(t *testing.T) {
+		stream := newScriptedStream(errNothingAnswered, errNothingAnswered)
+		cache := newFakeWorldCache()
 
-	run(t, slowRunner(t, stream, cache))
+		// The most the delay grows to has passed by the time the early
+		// attempt ends, so that it is the outage that holds here.
+		stream.during = func(attempt int) {
+			if attempt == 2 {
+				time.Sleep(2 * time.Hour)
+			}
+		}
 
-	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
-	cache.answer()
-	waitFor(t, "the attempt that does not wait", func() bool { return stream.asked() == 2 })
+		run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
 
-	stays(t, stream, 2, cache.answer)
+		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+		cache.answer()
+		waitFor(t, "the early attempt", func() bool { return stream.asked() == 2 })
+		time.Sleep(2 * time.Hour)
+
+		stays(t, stream, 2, cache.answer)
+	})
 }
 
-// A read answered before the attempt says nothing about what the attempt
-// met: it does not cut the wait that follows.
+// A read answered before the stream's request could go out does not cut the
+// delay that follows: not one from before the attempt, and not one from while
+// the request waited to be admitted.
 func TestRunnerTakesNoAnswerFromBeforeTheAttempt(t *testing.T) {
-	stream := newScriptedStream(errNothingAnswered, nil)
-	cache := newFakeWorldCache()
-	cache.answer()
+	synctest.Test(t, func(t *testing.T) {
+		stream := newScriptedStream(errNothingAnswered)
+		cache := newFakeWorldCache()
 
-	run(t, slowRunner(t, stream, cache))
+		stream.admitting = func(int) { cache.answer() }
 
-	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
-	stays(t, stream, 1)
+		run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
+
+		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+		stays(t, stream, 1)
+	})
 }
 
-// Once the stream has connected the outage is over, and the next one has its
-// own attempt that does not wait. The delay here is two seconds, of which at
-// least one is waited, so an attempt inside half a second of the answer is
-// the early one.
-func TestRunnerAsksEarlyAgainInTheNextOutage(t *testing.T) {
-	stream := newScriptedStream(errNothingAnswered, nil, errNothingAnswered, nil)
-	cache := newFakeWorldCache()
+// A read answered while the stream's request is out counts when the request
+// comes to nothing.
+func TestRunnerTakesAnAnswerFromDuringTheAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := newScriptedStream(errNothingAnswered)
+		cache := newFakeWorldCache()
 
-	runner := slowRunner(t, stream, cache)
-	runner.backoff = 2 * time.Second
+		stream.during = func(attempt int) {
+			if attempt == 1 {
+				cache.answer()
+				time.Sleep(10 * time.Second)
+			}
+		}
+
+		run(t, scriptedRunner(t, stream, cache, time.Hour, time.Hour))
+
+		time.Sleep(10*time.Second + registryEarlySpread + time.Millisecond)
+		synctest.Wait()
+		assert.Equal(t, 2, stream.asked())
+	})
+}
+
+// Once the stream has connected the outage is over, and the next has its own
+// early attempt, if the most the delay grows to has passed since the last.
+func TestRunnerAsksEarlyAgainInTheNextOutage(t *testing.T) {
+	const most = time.Minute
+
+	for name, up := range map[string]time.Duration{"after the most": 2 * most, "before the most": 10 * time.Second} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := newScriptedStream(errNothingAnswered, nil, errNothingAnswered)
+				cache := newFakeWorldCache()
+
+				run(t, scriptedRunner(t, stream, cache, 20*time.Second, most))
+
+				waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+				cache.answer()
+				waitFor(t, "the first outage's early attempt", func() bool { return stream.asked() == 2 })
+
+				// A stream that had connected is asked for again when
+				// the delay has run, answers or no answers.
+				time.Sleep(up)
+
+				stream.end <- struct{}{}
+
+				stays(t, stream, 2, cache.answer)
+				time.Sleep(20 * time.Second)
+				synctest.Wait()
+				require.Equal(t, 3, stream.asked())
+
+				if up < most {
+					stays(t, stream, 3, cache.answer)
+
+					return
+				}
+
+				cache.answer()
+				waitFor(t, "the second outage's early attempt", func() bool { return stream.asked() == 4 })
+			})
+		})
+	}
+}
+
+// The delay after an early attempt is doubled from the one that was cut, as it
+// would have been had that one run: not the same again, and not the first.
+func TestRunnerGoesOnDoublingTheDelayAfterAnEarlyAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := repeatingStream(errNothingAnswered)
+		cache := newFakeWorldCache()
+
+		run(t, scriptedRunner(t, stream, cache, 8*time.Second, 100*time.Second))
+
+		waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
+		cache.answer()
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+
+		require.GreaterOrEqual(t, stream.asked(), 6)
+		assert.Less(t, stream.askedAt(2).Sub(stream.askedAt(1)), 4*time.Second, "the early attempt")
+
+		// Half of each delay is always waited.
+		for i, delay := range []time.Duration{16 * time.Second, 32 * time.Second, 64 * time.Second, 100 * time.Second} {
+			waited := stream.askedAt(i + 3).Sub(stream.askedAt(i + 2))
+			assert.GreaterOrEqual(t, waited, delay/2)
+			assert.LessOrEqual(t, waited, delay)
+		}
+	})
+}
+
+// An early attempt is held back for a time of its own, up to a second, and is
+// never later than the delay it cuts would have had it.
+func TestRunnerSpreadsEarlyAttempts(t *testing.T) {
+	early := func(t *testing.T, delay time.Duration) time.Duration {
+		t.Helper()
+
+		stream := newScriptedStream(errNothingAnswered)
+		cache := newFakeWorldCache()
+
+		var answeredAt time.Time
+
+		stream.during = func(attempt int) {
+			if attempt == 1 {
+				cache.answer()
+
+				answeredAt = time.Now()
+			}
+		}
+
+		run(t, scriptedRunner(t, stream, cache, delay, delay))
+		time.Sleep(max(delay, registryEarlySpread) + time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, stream.asked())
+
+		return stream.askedAt(2).Sub(answeredAt)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		waits := map[time.Duration]bool{}
+
+		for range 20 {
+			wait := early(t, 10*time.Second)
+			waits[wait] = true
+
+			assert.Positive(t, wait)
+			assert.LessOrEqual(t, wait, registryEarlySpread)
+			assert.LessOrEqual(t, early(t, 100*time.Millisecond), 100*time.Millisecond)
+		}
+
+		assert.Greater(t, len(waits), 1, "two heads do not wait the same")
+	})
+}
+
+// # The bound
+//
+// Whatever the registry does, at most one delay is cut in each backoffMax, and
+// every other is as long as it would have been. Here a read is answered eight
+// times a second for an hour, against registries that end every attempt.
+func TestRunnerCutsOneDelayInEachBackoffMax(t *testing.T) {
+	const (
+		delay  = registryReconnectDelay
+		most   = registryReconnectMax
+		window = time.Hour
+	)
+
+	behind := &registry.BehindHorizonError{}
+
+	for name, tt := range map[string]struct {
+		script []error
+
+		// inFlight is how long a read is out before it is answered.
+		inFlight time.Duration
+	}{
+		"never answered":                    {script: []error{errNothingAnswered}},
+		"ends at once":                      {script: []error{errEndsAtOnce}},
+		"ends, then not answered":           {script: []error{errEndsAtOnce, errNothingAnswered}},
+		"the same, with reads in flight":    {script: []error{errEndsAtOnce, errNothingAnswered}, inFlight: time.Second},
+		"ends, then not answered twice":     {script: []error{errEndsAtOnce, errNothingAnswered, errNothingAnswered}},
+		"an event, a 410, not answered":     {script: []error{errEndsAfterAnEvent, behind, errNothingAnswered}},
+		"refused and not answered by turns": {script: []error{registry.ErrRateLimited, errNothingAnswered}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := repeatingStream(tt.script...)
+				cache := newFakeWorldCache()
+
+				run(t, scriptedRunner(t, stream, cache, delay, most))
+
+				for end := time.Now().Add(window); time.Now().Before(end); time.Sleep(125 * time.Millisecond) {
+					time.AfterFunc(tt.inFlight, cache.answer)
+				}
+
+				synctest.Wait()
+
+				var (
+					wait   = delay
+					cutAt  time.Time
+					cursor bool
+				)
+
+				for attempt := 1; attempt < stream.asked(); attempt++ {
+					answer := stream.answers(attempt)
+
+					if errors.Is(answer, errEndsAtOnce) || errors.Is(answer, errEndsAfterAnEvent) {
+						wait = delay
+					}
+
+					cursor = cursor || errors.Is(answer, errEndsAfterAnEvent)
+
+					// A cursor that is refused is dropped, and
+					// the stream asked for without it at once.
+					if errors.Is(answer, registry.ErrBehindHorizon) && cursor {
+						cursor = false
+
+						continue
+					}
+
+					next := stream.askedAt(attempt + 1)
+					if next.Sub(stream.askedAt(attempt)) < wait/2 {
+						assert.ErrorIs(t, answer, errNothingAnswered)
+
+						if !cutAt.IsZero() {
+							assert.GreaterOrEqual(t, next.Sub(cutAt), most, "attempt %d", attempt+1)
+						}
+
+						cutAt = next
+					}
+
+					wait = min(2*wait, most)
+				}
+			})
+		})
+	}
+}
+
+// # The head wires itself
+//
+// The reads are the head's own, of a registry that drops the first request for
+// the stream and gives the second. With an hour's delay, the second is made
+// only if the answer to a read reaches the runner.
+func TestTheHeadAsksForTheStreamAgainWhenItsOwnReadIsAnswered(t *testing.T) {
+	var asked atomic.Int64
+
+	app := sweepApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/changes") {
+			fmt.Fprint(w, `{"renderer_version":1,"revision":7,"head_node_id":"3"}`)
+
+			return
+		}
+
+		if asked.Add(1) == 1 {
+			// Nothing is written: the client sees the connection close.
+			panic(http.ErrAbortHandler)
+		}
+
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+
+		<-r.Context().Done()
+	})
+	app.cfg.RegistryCachePath = filepath.Join(t.TempDir(), "cache.json")
+
+	runner := app.followRegistry()
+	app.state.SetRegistryHook(nil)
+
+	runner.backoff = time.Hour
 	runner.backoffMax = time.Hour
 	run(t, runner)
 
-	waitFor(t, "the first attempt", func() bool { return stream.asked() == 1 })
-	cache.answer()
-	waitFor(t, "the first outage's early attempt", func() bool { return stream.asked() == 2 })
-	assert.Less(t, stream.askedAt(2).Sub(stream.askedAt(1)), 900*time.Millisecond)
+	waitFor(t, "the first request", func() bool { return asked.Load() == 1 })
 
-	// The stream ends. It had connected, so the registry was there a
-	// moment ago and the short delay is waited out, reads answered or not.
-	// The attempt after it meets nothing: a second outage.
-	stream.end <- struct{}{}
+	app.mapBatcher.WorldChanged(3, 7)
 
-	stays(t, stream, 2, cache.answer)
-	waitFor(t, "the attempt after the delay", func() bool { return stream.asked() == 3 })
-	assert.GreaterOrEqual(t, stream.askedAt(3).Sub(stream.askedAt(2)), 900*time.Millisecond,
-		"a stream that had connected is asked for again after the delay, answers or no answers")
-
-	answeredAt := time.Now()
-
-	cache.answer()
-	waitFor(t, "the second outage's early attempt", func() bool { return stream.asked() == 4 })
-	assert.Less(t, stream.askedAt(4).Sub(answeredAt), 900*time.Millisecond)
+	waitFor(t, "the early request", func() bool { return asked.Load() == 2 })
 }

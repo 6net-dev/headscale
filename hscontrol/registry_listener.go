@@ -730,8 +730,8 @@ func feedRefused(err error) bool {
 //
 // A head with no stream is told of no change. It goes on reading each World
 // once a minute, but if the registry is refusing those reads as well, a node
-// whose access was withdrawn keeps the World this head last held for as long
-// as the refusals last: nothing names it, so no grace runs for it. Closing
+// that changed keeps the World this head last held for as long as the
+// refusals last: nothing names it, so no grace runs for it. Closing
 // every node instead would turn a limiter's fault into a whole outage, and is
 // not done. What is done is to say so, at Error, once the refusal has lasted
 // [registryRefusedAfter] and again every [registryRefusedEvery], because an
@@ -799,7 +799,7 @@ func (r *registryRunner) pause(ctx context.Context, d time.Duration) bool {
 		log.Error().
 			Dur("refused.for", time.Since(r.refusedSince)).
 			Msg("the registry is refusing the change stream; this head is told of no change, " +
-				"and a withdrawal waits until the stream is given or the node is read")
+				"and changes wait until the stream is given or each node is read")
 	}
 }
 

@@ -978,8 +978,10 @@ func (s *worldStore) heard(result readResult, now time.Time) bool {
 		return false
 	}
 
+	// Never less than nothing: the time of the last one may have been read
+	// from the file, and the clock may have been set back since.
 	if !s.refusedAt.IsZero() {
-		s.refusedTotal += min(now.Sub(s.refusedAt), worldRefusalGap)
+		s.refusedTotal += max(0, min(now.Sub(s.refusedAt), worldRefusalGap))
 	}
 
 	s.refusedAt = now
@@ -1361,7 +1363,7 @@ func (s *worldStore) failed(
 	}
 
 	if !e.counted.IsZero() {
-		e.refused += min(now.Sub(e.counted), worldRefusalGap)
+		e.refused += max(0, min(now.Sub(e.counted), worldRefusalGap))
 	}
 
 	e.counted = now
@@ -1851,6 +1853,10 @@ func (s *worldStore) refusal(e *worldEntry) WorldRefusal {
 // refused read than one gap had no gap open from it; neither had one that had
 // heard an answer since, or nothing. And a time written down that is still to
 // come, on a clock that was set back, says nothing at all.
+//
+// A gap is taken up once for each restart, not once for a node's life: a head
+// restarted over and over, refused a read before it stops and another as it
+// starts, counts a gap each time.
 //
 // Both clocks are taken up the same way: the head's from the last read of any
 // node that was refused, and a node's own from the last refused read of that

@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -383,7 +385,14 @@ func (f *fakeWorldCache) SnapshotWorlds() (map[types.NodeID]*registry.World, map
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.worlds, mapper.WorldMarks{Changed: f.unread, Refused: f.refused, Closed: f.shut}
+	// Copies, as the store's own are: the runner reads what it is handed
+	// after this returns, while a test goes on changing what the cache
+	// holds.
+	return maps.Clone(f.worlds), mapper.WorldMarks{
+		Changed: maps.Clone(f.unread),
+		Refused: maps.Clone(f.refused),
+		Closed:  slices.Clone(f.shut),
+	}
 }
 
 func (f *fakeWorldCache) WorldsUnsaved() <-chan struct{} { return f.unsaved }

@@ -37,6 +37,10 @@ var (
 		"node not found in registration cache",
 	)
 	ErrCouldNotConvertNodeInterface = errors.New("failed to convert node interface")
+
+	errNoNodeID = errors.New(
+		"the database gives no id for a node: nodes.id needs a sequence, owned by it or as its default",
+	)
 )
 
 // ListPeers returns peers of node, regardless of any Policy or if the node is expired.
@@ -339,6 +343,84 @@ func RegisterNodeForTest(tx *gorm.DB, node types.Node, ipv4 *netip.Addr, ipv6 *n
 		Msg("Test node registered with the database")
 
 	return &node, nil
+}
+
+// ReserveNodeID takes the next node id and commits that it is taken, in a
+// write of its own. No node is given it again, whatever becomes of the node it
+// was reserved for: not when the write of that node is undone, and not after a
+// restart. The caller creates the node with it.
+//
+// SQLite counts the ids of the table in a row of sqlite_sequence, which is
+// undone with the transaction that moved it, so the row is moved here. The id
+// is above that count and above every id in the table. A table that never held
+// a node has no such row yet.
+//
+// A Postgres sequence is not undone with a transaction. It is asked in a
+// transaction of its own all the same, because its last value is only sure to
+// be on disk once one that took it has committed. The id is the sequence's
+// next, whatever is in the table: one that was put there by other means is
+// refused when the node is created, and the next id is asked for by the next
+// attempt.
+func (hsdb *HSDatabase) ReserveNodeID() (types.NodeID, error) {
+	return Write(hsdb.DB, func(tx *gorm.DB) (types.NodeID, error) {
+		next := nextSQLiteNodeID
+		if tx.Name() == types.DatabasePostgres {
+			next = nextPostgresNodeID
+		}
+
+		id, err := next(tx)
+		if err != nil {
+			return 0, fmt.Errorf("reserving a node id: %w", err)
+		}
+
+		if id == nil || *id == 0 {
+			return 0, errNoNodeID
+		}
+
+		return types.NodeID(*id), nil
+	})
+}
+
+func nextSQLiteNodeID(tx *gorm.DB) (*uint64, error) {
+	var id *uint64
+
+	err := tx.Raw(`UPDATE sqlite_sequence
+		SET seq = max(seq, (SELECT coalesce(max(id), 0) FROM nodes)) + 1
+		WHERE name = 'nodes' RETURNING seq`).Scan(&id).Error
+	if err != nil || id != nil {
+		return id, err
+	}
+
+	err = tx.Raw(`INSERT INTO sqlite_sequence (name, seq)
+		SELECT 'nodes', coalesce(max(id), 0) + 1 FROM nodes RETURNING seq`).Scan(&id).Error
+
+	return id, err
+}
+
+// nextPostgresNodeID takes the next id of the sequence the column owns. A
+// column that owns none, as one whose sequence was made apart from it, has a
+// default that an insert would take its id from, and that is evaluated instead.
+func nextPostgresNodeID(tx *gorm.DB) (*uint64, error) {
+	var id *uint64
+
+	err := tx.Raw(`SELECT nextval(pg_get_serial_sequence('nodes', 'id'))`).Scan(&id).Error
+	if err != nil || id != nil {
+		return id, err
+	}
+
+	var byDefault *string
+
+	err = tx.Raw(`SELECT pg_get_expr(d.adbin, d.adrelid)
+		FROM pg_attrdef d
+		JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+		WHERE d.adrelid = 'nodes'::regclass AND a.attname = 'id'`).Scan(&byDefault).Error
+	if err != nil || byDefault == nil {
+		return nil, err
+	}
+
+	err = tx.Raw(`SELECT ` + *byDefault).Scan(&id).Error
+
+	return id, err
 }
 
 // NodeSetNodeKey sets the node key of a node and saves it to the database.

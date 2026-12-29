@@ -686,11 +686,9 @@ func TestRegistryRotationIsPublishedOnceRecorded(t *testing.T) {
 // the id it comes with, and the World it answers is nil in exactly that case
 // (see [registry.RegistrationResult]).
 //
-// A lost response produces the rollback rather than a failed commit:
-// [hsdb.Write] commits after its callback returns and gorm offers no hook on
-// the commit itself, so nothing reachable from a test can fail it. The two are
-// the same fact from the head's side — Gentility recorded a registration the
-// head did not keep — and a lost response is the likelier of them.
+// A lost response produces the rollback here. A commit that fails is the same
+// fact from the head's side — Gentility recorded a registration the head did
+// not keep — and is [TestSentIDWhenTheCommitFails].
 func TestRegistryRetryAfterALostAcceptanceRebinds(t *testing.T) {
 	fake := newFakeRegistry(t)
 	s, reusable, _ := registryTestState(t, fake)

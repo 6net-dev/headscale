@@ -2,9 +2,11 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	"tailscale.com/types/key"
 )
 
@@ -429,15 +432,109 @@ func TestOneAttemptTakesOneID(t *testing.T) {
 }
 
 // TestNoRegistryReservesNoID: a head with no registry sends no id, and leaves
-// them to the database.
+// them to the database: a write that is undone takes none.
 func TestNoRegistryReservesNoID(t *testing.T) {
 	s, pak, _ := registryTestState(t, nil)
 
-	for want := types.NodeID(1); want <= 2; want++ {
+	register := func() (types.NodeView, error) {
 		node, _, err := s.HandleNodeFromPreAuthKey(
 			registerRequest(pak, key.NewNode().Public()), key.NewMachine().Public(),
 		)
-		require.NoError(t, err)
-		require.Equal(t, want, node.ID())
+
+		return node, err
 	}
+
+	require.NoError(t, s.db.DB.Exec(`CREATE TRIGGER undo AFTER INSERT ON nodes
+		BEGIN SELECT RAISE(ABORT, 'undone'); END`).Error)
+
+	_, err := register()
+	require.ErrorContains(t, err, "undone")
+	require.NoError(t, s.db.DB.Exec(`DROP TRIGGER undo`).Error)
+
+	node, err := register()
+	require.NoError(t, err)
+	require.Equal(t, types.NodeID(1), node.ID())
+}
+
+// failCommits makes every commit fail that follows a write of a node of the
+// kind that when names, "INSERT" or "UPDATE", until the function it answers is
+// called. The write itself succeeds: a row beside it breaks a foreign key that
+// is not looked at before the commit.
+func failCommits(t *testing.T, s *State, when string) func() {
+	t.Helper()
+
+	exec := func(statement string) {
+		t.Helper()
+		require.NoError(t, s.db.DB.Exec(statement).Error)
+	}
+
+	exec(`CREATE TABLE commit_parent (id integer PRIMARY KEY)`)
+	exec(`CREATE TABLE commit_child (parent integer
+		REFERENCES commit_parent (id) DEFERRABLE INITIALLY DEFERRED)`)
+	exec(`CREATE TRIGGER fail_commit AFTER ` + when + ` ON nodes
+		BEGIN INSERT INTO commit_child VALUES (1); END`)
+
+	return func() {
+		t.Helper()
+
+		// SQLite leaves a transaction open whose commit failed.
+		exec(`ROLLBACK`)
+		exec(`DROP TRIGGER fail_commit`)
+		exec(`DROP TABLE commit_child`)
+		exec(`DROP TABLE commit_parent`)
+	}
+}
+
+// TestSentIDWhenTheCommitFails: the registry recorded the registration and
+// said so, and the head's commit then fails. The id stays taken.
+func TestSentIDWhenTheCommitFails(t *testing.T) {
+	h := newSendingHead(t)
+	first, second := h.device(t), h.device(t)
+
+	mend := failCommits(t, h.s, "INSERT")
+
+	_, err := h.register(first)
+	require.ErrorContains(t, err, "FOREIGN KEY")
+	require.Len(t, h.r.ids(), 1, "the registry was asked, and said yes")
+
+	mend()
+	assertNoNodes(t, h.s)
+
+	node, err := h.register(second)
+	require.NoError(t, err)
+	h.requireSent(t, node, 2)
+
+	again, err := h.register(first)
+	require.NoError(t, err)
+	h.requireSent(t, again, 3)
+}
+
+var errNotReserved = errors.New("not reserved")
+
+// TestNoIDIsSentThatIsNotReserved: where the head cannot reserve an id, the
+// registration fails with nothing sent and nothing written.
+func TestNoIDIsSentThatIsNotReserved(t *testing.T) {
+	h := newSendingHead(t)
+	d := h.device(t)
+
+	refuse := true
+
+	err := h.s.db.DB.Callback().Row().Before("gorm:row").
+		Register("test:not_reserved", func(tx *gorm.DB) {
+			if refuse && strings.Contains(tx.Statement.SQL.String(), "sqlite_sequence") {
+				_ = tx.AddError(errNotReserved)
+			}
+		})
+	require.NoError(t, err)
+
+	_, err = h.register(d)
+	require.ErrorIs(t, err, errNotReserved)
+	require.Empty(t, h.r.ids())
+	assertNoNodes(t, h.s)
+
+	refuse = false
+
+	node, err := h.register(d)
+	require.NoError(t, err)
+	h.requireSent(t, node, 1)
 }

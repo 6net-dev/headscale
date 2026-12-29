@@ -25,7 +25,8 @@ sends it, so the id stays taken when that write is undone and after a restart,
 on SQLite and on Postgres. Each attempt to register a new node takes one id,
 whether or not the node is kept, so ids have gaps. If the registry refuses an id
 because it has another node under it, that attempt fails and the next one is
-sent with a new id.
+sent with a new id. On Postgres `nodes.id` must have a sequence, owned by the
+column or as its default, or no node can be registered.
 
 Cut off from the registry, the head is **fail-static, not fail-closed**: it goes
 on serving the netmaps it last rendered — including access the registry has

@@ -177,6 +177,31 @@ func TestReserveNodeID(t *testing.T) {
 	}
 }
 
+// TestReserveNodeIDFromTheDefault: a Postgres column that owns no sequence
+// takes its ids from its default. One with neither gives none, and says so.
+func TestReserveNodeIDFromTheDefault(t *testing.T) {
+	db := newPostgresTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+
+	first, err := db.ReserveNodeID()
+	require.NoError(t, err)
+
+	require.NoError(t, db.DB.Exec(`ALTER SEQUENCE nodes_id_seq OWNED BY NONE`).Error)
+
+	second, err := db.ReserveNodeID()
+	require.NoError(t, err)
+	require.Equal(t, first+1, second)
+
+	// And an insert takes the one after it.
+	node := db.CreateNodeForTest(db.CreateUserForTest("default-user"))
+	require.Equal(t, second+1, node.ID)
+
+	require.NoError(t, db.DB.Exec(`ALTER TABLE nodes ALTER COLUMN id DROP DEFAULT`).Error)
+
+	_, err = db.ReserveNodeID()
+	require.ErrorIs(t, err, errNoNodeID)
+}
+
 // TestReserveNodeIDAboveTheTable: SQLite's own count is behind the ids that
 // are in the table, or is not there. The id is above them all the same.
 func TestReserveNodeIDAboveTheTable(t *testing.T) {

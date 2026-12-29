@@ -32,23 +32,28 @@ const (
 	gatewayAddr  = "fd7a:115c:a1e0:1::1"
 )
 
-// fakeWorlds is the World store the rewrite reads, standing in for Gentility.
+// fakeWorlds is the World store the head reads, standing in for Gentility.
 type fakeWorlds struct {
 	mu     sync.Mutex
 	worlds map[string]*registry.World
 	errs   map[string]error
 	calls  map[string]int
 
+	// every, when set, is what every call is answered with.
+	every error
+
 	// budgets is how long each call had left when it arrived, which is
-	// what says whether the fetches share a deadline or hold their own.
+	// what says whether the reads share a deadline or hold their own.
 	budgets map[string]time.Duration
 
-	// slow is how long a call takes, so one fetch can be made to eat into
-	// whatever budget the next one is given.
+	// slow is how long a call takes, and held a gate a call waits behind
+	// until it is closed. Either way the answer is the one that stood when
+	// the call ARRIVED, as a read that began before a change is answered.
 	slow map[string]time.Duration
+	held map[string]chan struct{}
 
 	// inFlight and peak are how many calls were running at once, which is
-	// what says whether a sweep is a pool or a queue of one.
+	// what says whether the reader is a pool or a queue of one.
 	inFlight int
 	peak     int
 }
@@ -66,6 +71,14 @@ func (f *fakeWorlds) World(ctx context.Context, headNodeID string) (*registry.Wo
 	}
 
 	slow := f.slow[headNodeID]
+	gate := f.held[headNodeID]
+
+	world, known := f.worlds[headNodeID]
+
+	err := f.every
+	if err == nil {
+		err = f.errs[headNodeID]
+	}
 
 	f.mu.Unlock()
 
@@ -73,21 +86,71 @@ func (f *fakeWorlds) World(ctx context.Context, headNodeID string) (*registry.Wo
 		time.Sleep(slow)
 	}
 
+	if gate != nil {
+		<-gate
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.inFlight--
 
-	if err, ok := f.errs[headNodeID]; ok {
+	if err != nil {
 		return nil, err
 	}
 
-	world, ok := f.worlds[headNodeID]
-	if !ok {
+	if !known {
 		return nil, registry.ErrUnknownNode
 	}
 
 	return world, nil
+}
+
+// give, fail and failEvery change what the store answers, for a test whose
+// reads are running while it does.
+func (f *fakeWorlds) give(world *registry.World) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.worlds[world.HeadNodeID] = world
+	delete(f.errs, world.HeadNodeID)
+}
+
+func (f *fakeWorlds) fail(headNodeID string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if err == nil {
+		delete(f.errs, headNodeID)
+	} else {
+		f.errs[headNodeID] = err
+	}
+}
+
+// gate makes every read of one node wait until release is called for it.
+//
+//nolint:unparam // general on purpose: which node a test holds is the test's to say
+func (f *fakeWorlds) gate(headNodeID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.held[headNodeID] = make(chan struct{})
+}
+
+//nolint:unparam // as gate
+func (f *fakeWorlds) release(headNodeID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	close(f.held[headNodeID])
+	delete(f.held, headNodeID)
+}
+
+func (f *fakeWorlds) failEvery(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.every = err
 }
 
 func (f *fakeWorlds) budgetFor(headNodeID string) time.Duration {
@@ -95,6 +158,14 @@ func (f *fakeWorlds) budgetFor(headNodeID string) time.Duration {
 	defer f.mu.Unlock()
 
 	return f.budgets[headNodeID]
+}
+
+// inFlightNow is how many calls this store has running.
+func (f *fakeWorlds) inFlightNow() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.inFlight
 }
 
 // peakInFlight is the most calls this store ever had running at once.
@@ -132,26 +203,37 @@ func newFakeWorlds(worlds map[string]*registry.World) *fakeWorlds {
 		calls:   map[string]int{},
 		budgets: map[string]time.Duration{},
 		slow:    map[string]time.Duration{},
+		held:    map[string]chan struct{}{},
 	}
 }
 
 func newTestMapper(store worldSource) *mapper {
 	return &mapper{
-		cfg:        &types.Config{BaseDomain: baseDomain},
-		regClient:  store,
-		worldCache: map[types.NodeID]cachedWorld{},
-		worldTTL:   defaultWorldTTL,
-		now:        time.Now,
+		cfg:    &types.Config{BaseDomain: baseDomain},
+		worlds: newWorldStore(store),
 	}
 }
 
-// clock is a hand-wound now for the cache TTL, which is otherwise only
-// testable by waiting a minute.
-type clock struct{ at time.Time }
+// clock is a hand-wound now for the store, whose minutes and half-minutes are
+// otherwise only testable by waiting for them.
+type clock struct {
+	mu sync.Mutex
+	at time.Time
+}
 
-func (c *clock) now() time.Time { return c.at }
+func (c *clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
-func (c *clock) advance(d time.Duration) { c.at = c.at.Add(d) }
+	return c.at
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.at = c.at.Add(d)
+}
 
 // world is a v1 World for one node: its own addresses and names, and the
 // filters that decide who it can see.
@@ -323,8 +405,10 @@ func TestRewriteSaysNothingAboutAPeerItCouldNotReach(t *testing.T) {
 	assert.Empty(t, resp.PeersRemoved, "a transient failure is not a revocation")
 }
 
-// With something cached, a transient failure serves the peer as last seen —
-// the same stale-but-sealed rule the node's own World follows.
+// With something held, a transient failure serves the peer as last seen —
+// the same stale-but-sealed rule the node's own World follows. The build
+// itself asks nothing: with the stream down it is the paced reader that asks
+// again once the World is a minute old, and it is that read that fails.
 func TestRewriteServesAPeerAsLastSeenThroughAnOutage(t *testing.T) {
 	store := newFakeWorlds(map[string]*registry.World{
 		"1": world("1", "acme", "n1", []string{selfAddr},
@@ -334,14 +418,20 @@ func TestRewriteServesAPeerAsLastSeenThroughAnOutage(t *testing.T) {
 
 	tick := &clock{at: time.Now()}
 	m := newTestMapper(store)
-	m.now = tick.now
+	m.worlds.now = tick.now
 
 	first := &tailcfg.MapResponse{Peers: []*tailcfg.Node{worldNode(2, "100.64.0.2")}}
 	require.NoError(t, m.rewriteFromRegistry(types.NodeID(1), first))
 	require.Len(t, first.Peers, 1)
 
-	store.errs["2"] = errors.New("registry down")
+	store.failEvery(errRegistryDown)
 	tick.advance(2 * defaultWorldTTL)
+
+	for range 2 {
+		m.worlds.pump()
+		m.worlds.reads.Wait()
+		tick.advance(worldReadPace)
+	}
 
 	again := &tailcfg.MapResponse{Peers: []*tailcfg.Node{worldNode(2, "100.64.0.2")}}
 	require.NoError(t, m.rewriteFromRegistry(types.NodeID(1), again))
@@ -349,12 +439,13 @@ func TestRewriteServesAPeerAsLastSeenThroughAnOutage(t *testing.T) {
 	require.Len(t, again.Peers, 1)
 	assert.Equal(t, []string{reachedAddr + "/128"}, prefixes(t, again.Peers[0]))
 	assert.Empty(t, again.PeersRemoved)
-	assert.Equal(t, 2, store.callsFor("2"), "the stale entry was re-fetched, then fallen back on")
+	assert.Equal(t, 2, store.callsFor("2"), "the old entry was asked about again, once, and kept")
 }
 
-// A cached World is a copy of a document that moves, so it goes stale on its
-// own even if no change event ever arrives.
-func TestRewriteRefetchesAPeerWorldPastItsTTL(t *testing.T) {
+// A map build asks the registry nothing about a World the head holds: a
+// build touches the node and every one of its peers, and the change stream is
+// what says a document moved.
+func TestRewriteReadsNothingItHolds(t *testing.T) {
 	store := newFakeWorlds(map[string]*registry.World{
 		"1": world("1", "acme", "n1", []string{selfAddr},
 			registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128", Ports: []int{443}}),
@@ -363,49 +454,19 @@ func TestRewriteRefetchesAPeerWorldPastItsTTL(t *testing.T) {
 
 	tick := &clock{at: time.Now()}
 	m := newTestMapper(store)
-	m.now = tick.now
+	m.worlds.now = tick.now
 
-	build := func() {
+	for range 3 {
 		resp := &tailcfg.MapResponse{Peers: []*tailcfg.Node{worldNode(2, "100.64.0.2")}}
 		require.NoError(t, m.rewriteFromRegistry(types.NodeID(1), resp))
 		require.Len(t, resp.Peers, 1)
+
+		// Hours pass between builds. No build is a reason to ask.
+		tick.advance(3 * time.Hour)
 	}
 
-	build()
-	tick.advance(defaultWorldTTL / 2)
-	build()
-	assert.Equal(t, 1, store.callsFor("2"), "inside the TTL the cache answers")
-
-	tick.advance(defaultWorldTTL)
-	build()
-	assert.Equal(t, 2, store.callsFor("2"), "past the TTL the document is read again")
-}
-
-// The seam B6's change stream invalidates by: an event names a node, and the
-// next map build reads that node's World afresh rather than waiting out a TTL.
-func TestInvalidateWorldForcesARefetch(t *testing.T) {
-	store := newFakeWorlds(map[string]*registry.World{
-		"1": world("1", "acme", "n1", []string{selfAddr},
-			registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128", Ports: []int{443}}),
-		"2": world("2", "acme", "reached", []string{reachedAddr}),
-	})
-
-	m := newTestMapper(store)
-
-	build := func() {
-		resp := &tailcfg.MapResponse{Peers: []*tailcfg.Node{worldNode(2, "100.64.0.2")}}
-		require.NoError(t, m.rewriteFromRegistry(types.NodeID(1), resp))
-		require.Len(t, resp.Peers, 1)
-	}
-
-	build()
-	build()
-	require.Equal(t, 1, store.callsFor("2"))
-
-	m.invalidateWorld(types.NodeID(2))
-
-	build()
-	assert.Equal(t, 2, store.callsFor("2"))
+	assert.Equal(t, 1, store.callsFor("1"), "the node's own World is read once")
+	assert.Equal(t, 1, store.callsFor("2"), "and so is its peer's")
 }
 
 // Every peer gets its own budget. One shared deadline across a map build means
@@ -429,9 +490,9 @@ func TestRewriteGivesEveryPeerItsOwnBudget(t *testing.T) {
 
 	for _, id := range []string{"2", "3"} {
 		budget := store.budgetFor(id)
-		assert.LessOrEqual(t, budget, registryPeerTimeout,
-			"peer %s was handed more than a peer's budget, so the budget is shared", id)
-		assert.Greater(t, budget, registryPeerTimeout-50*time.Millisecond,
+		assert.LessOrEqual(t, budget, registryReadTimeout,
+			"peer %s was handed more than a read's budget, so the budget is shared", id)
+		assert.Greater(t, budget, registryReadTimeout-50*time.Millisecond,
 			"peer %s paid for a slow peer before it", id)
 	}
 }
@@ -577,26 +638,6 @@ func TestRewriteWithholdsAResponseItCannotSeal(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no cached world")
-}
-
-// A peer's World is read once and remembered: a map build touches every peer,
-// and the change stream is what keeps the cache current.
-func TestRewriteReadsAPeerWorldOnce(t *testing.T) {
-	store := newFakeWorlds(map[string]*registry.World{
-		"1": world("1", "acme", "n1", []string{selfAddr},
-			registry.Filter{Src: selfAddr + "/128", Dst: reachedAddr + "/128", Ports: []int{443}}),
-		"2": world("2", "acme", "reached", []string{reachedAddr}),
-	})
-	mapper := newTestMapper(store)
-
-	for range 3 {
-		resp := &tailcfg.MapResponse{Peers: []*tailcfg.Node{worldNode(2, "100.64.0.2")}}
-		require.NoError(t, mapper.rewriteFromRegistry(types.NodeID(1), resp))
-		require.Len(t, resp.Peers, 1)
-	}
-
-	assert.Equal(t, 1, store.callsFor("2"), "the peer's World is cached")
-	assert.Equal(t, 3, store.callsFor("1"), "the node's own World is read fresh")
 }
 
 // A document whose shape this head does not know is one it cannot enforce.

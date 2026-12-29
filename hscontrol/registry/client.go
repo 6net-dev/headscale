@@ -56,7 +56,13 @@ const (
 	// heartbeats, so silence is not a quiet network — it is a stream that
 	// has stopped, and a head that keeps waiting on one is a head that has
 	// stopped hearing about changes without knowing it.
-	defaultIdleTimeout = 60 * time.Second
+	//
+	// Gentility heartbeats every fifteen seconds, so this is two missed
+	// and most of a third. It is no longer than that because a registry
+	// that has gone without closing the connection is told from one that
+	// is failing by this silence, and the head goes on believing what the
+	// stream last said until it is noticed.
+	defaultIdleTimeout = 40 * time.Second
 )
 
 // maxDocumentBytes caps a JSON body this client reads into memory.
@@ -83,7 +89,10 @@ var (
 	// ErrRateLimited: 429.
 	ErrRateLimited = errors.New("registry: too many calls")
 
-	// ErrUnknownNode: an unrecognized 404 on world or rotate. Not removal authority.
+	// ErrUnknownNode: a world 404 that says so in Gentility's own words
+	// (`unknown_node`), or any 404 on rotate. Not removal authority. A world
+	// 404 that says nothing this head recognises is a [StatusError]: it may
+	// not be Gentility's answer about the node at all.
 	ErrUnknownNode = errors.New("registry: unknown node")
 
 	// ErrRemoved: a world 404 explicitly identifies a revoked node.
@@ -128,7 +137,48 @@ var (
 	// ErrBehindHorizon: 410 on changes. Match with errors.Is; recover the
 	// horizon itself with errors.As on [BehindHorizonError].
 	ErrBehindHorizon = errors.New("registry: cursor behind the compaction horizon")
+
+	// ErrBusy: the call was not made. The head allows itself a set number
+	// of calls to the registry, and this one waited for its turn for as
+	// long as a call may take and did not get it. Transient: whoever asked
+	// asks again.
+	ErrBusy = errors.New("registry: the head is making as many calls as it may")
 )
+
+// StatusError is an HTTP answer this channel has no meaning for: a 5xx, a 410
+// on world, a 404 that is not in Gentility's words. Something answered, and
+// what it said is not an answer about the node. A caller that has to tell
+// "the registry is there and is not giving this" from "the registry cannot be
+// reached" matches it with errors.As; a request that never got an answer is
+// never one of these.
+type StatusError struct {
+	Call   string
+	Status int
+}
+
+// BodyError is an answer that arrived whole and that this head cannot read: a
+// body that is not the document the call returns, or one past
+// [maxDocumentBytes]. Something answered, so unlike a body cut off on the way
+// it says the registry is there.
+type BodyError struct {
+	// Size is how much of the body was read: all of it, or the cap and
+	// one byte more.
+	Size int
+	Err  error
+}
+
+func (e *BodyError) Error() string {
+	return fmt.Sprintf("registry: a body of %d bytes this head cannot read: %v", e.Size, e.Err)
+}
+
+func (e *BodyError) Unwrap() error { return e.Err }
+
+// errDocumentTooLarge is a body past [maxDocumentBytes].
+var errDocumentTooLarge = errors.New("larger than a document may be")
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("registry: %s returned %d", e.Call, e.Status)
+}
 
 // BehindHorizonError is the 410 the change stream answers a cursor below the
 // compaction horizon with. It carries the horizon so the head can say how far
@@ -164,6 +214,10 @@ type Client struct {
 	// idleTimeout is how long the open stream may go without a line. See
 	// [defaultIdleTimeout].
 	idleTimeout time.Duration
+
+	// admit is asked before a registration, a rotation and the change
+	// stream's request are sent. See [WithAdmission].
+	admit func(context.Context) error
 }
 
 // Option configures a [Client] at construction. Everything the contract fixes
@@ -177,6 +231,24 @@ type Option func(*Client)
 // is cut every heartbeat gap.
 func WithIdleTimeout(d time.Duration) Option {
 	return func(c *Client) { c.idleTimeout = d }
+}
+
+// WithAdmission has the client ask before it sends a registration, a key
+// rotation or the change stream's request, and not send the call if it is
+// answered an error. The head counts every call it makes of the registry
+// against what the registry allows it, and this is where these three are
+// counted; a World read is counted by whoever asks for it.
+func WithAdmission(admit func(context.Context) error) Option {
+	return func(c *Client) { c.admit = admit }
+}
+
+// admitted asks [WithAdmission]'s function, if there is one.
+func (c *Client) admitted(ctx context.Context) error {
+	if c.admit == nil {
+		return nil
+	}
+
+	return c.admit(ctx)
 }
 
 // New returns a client for the Gentility at baseURL, authenticating every
@@ -233,12 +305,19 @@ func (c *Client) World(ctx context.Context, headNodeID string) (*World, error) {
 			Error string `json:"error"`
 		}
 
+		// Both refusals are read out of the body, because a 404 is also
+		// what a proxy, a wrong path or a half-started server answers,
+		// and neither of those knows anything about the node.
 		err := decodeDocument(resp, &refusal)
 		if err == nil && refusal.Error == "removed" {
 			return nil, ErrRemoved
 		}
 
-		return nil, ErrUnknownNode
+		if err == nil && refusal.Error == "unknown_node" {
+			return nil, ErrUnknownNode
+		}
+
+		return nil, &StatusError{Call: "world", Status: resp.StatusCode}
 	case http.StatusConflict:
 		return nil, ErrNotRendered
 	default:
@@ -252,6 +331,11 @@ func (c *Client) World(ctx context.Context, headNodeID string) (*World, error) {
 // transaction and rolls that transaction back on any error, so a registration
 // is never committed on the head that Gentility has not recorded.
 func (c *Client) Register(ctx context.Context, reg Registration) (*RegistrationResult, error) {
+	err := c.admitted(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	resp, err := c.post(ctx, "/overlay/head/register", reg)
 	if err != nil {
 		return nil, err
@@ -292,6 +376,11 @@ func (c *Client) Register(ctx context.Context, reg Registration) (*RegistrationR
 // transaction for the same reason [Client.Register] is. Idempotent on the new
 // key: a retry with the same rotation is a 204 like the first call.
 func (c *Client) Rotate(ctx context.Context, rot Rotation) error {
+	err := c.admitted(ctx)
+	if err != nil {
+		return err
+	}
+
 	resp, err := c.post(ctx, "/overlay/head/rotate", rot)
 	if err != nil {
 		return err
@@ -313,16 +402,21 @@ func (c *Client) Rotate(ctx context.Context, rot Rotation) error {
 // ChangeHandler is what a caller does with the stream.
 //
 // Connected is called once each time the stream opens, BEFORE any event.
-// The caller attempts an owed recovery sweep here; ordinary cursor resumes
-// need no sweep. A partial sweep must not prevent event delivery.
+// The caller hands over an owed recovery sweep here; ordinary cursor resumes
+// need no sweep. It must not wait for the sweep: nothing is read past it.
 // Changed is called for each event, in seq order.
 //
-// Both are called on the goroutine that called [Client.Changes], so neither
-// needs a lock of its own and neither may block for long: a slow handler is
+// Line is called for every line the stream delivers, a heartbeat included,
+// before whatever the line carries is acted on: it is the registry saying it
+// is there.
+//
+// All three are called on the goroutine that called [Client.Changes], so none
+// needs a lock of its own and none may block for long: a slow handler is
 // backpressure on the stream.
 type ChangeHandler struct {
 	Connected func() error
 	Changed   func(Change) error
+	Line      func()
 }
 
 // Changes follows the change stream from a cursor until the context is
@@ -360,6 +454,11 @@ func (c *Client) Changes(ctx context.Context, since *int64, h ChangeHandler) err
 	path := "/overlay/head/changes"
 	if since != nil {
 		path += "?since=" + strconv.FormatInt(*since, 10)
+	}
+
+	err := c.admitted(ctx)
+	if err != nil {
+		return err
 	}
 
 	// The stream's own context, so the idle watchdog has something to
@@ -402,9 +501,9 @@ func (c *Client) Changes(ctx context.Context, since *int64, h ChangeHandler) err
 		return c.common(resp, "changes")
 	}
 
-	// Before the watchdog, not after: Connected full-refreshes every cached
-	// World, and no line can arrive while it runs, so a slow refresh would
-	// otherwise trip a stream that has done nothing wrong.
+	// Before the watchdog, not after: no line can arrive while Connected
+	// runs, so a slow one would otherwise trip a stream that has done
+	// nothing wrong.
 	if h.Connected != nil {
 		err := h.Connected()
 		if err != nil {
@@ -422,6 +521,10 @@ func (c *Client) Changes(ctx context.Context, since *int64, h ChangeHandler) err
 
 	err = readChanges(streamCtx, resp.Body, h.Changed, func() {
 		watchdog.Reset(c.idleTimeout)
+
+		if h.Line != nil {
+			h.Line()
+		}
 	})
 
 	// The cancellation the watchdog caused surfaces as a context error;
@@ -528,8 +631,26 @@ func behindHorizon(resp *http.Response) error {
 // decodeDocument reads one JSON body, bounded by [maxDocumentBytes]. Every
 // decode on this channel goes through here so the cap is one rule rather than
 // a habit somebody has to remember at each new call site.
+//
+// A body that could not be read to its end is the transport's failure and is
+// returned as it is. One that was read whole and is too large, or is not the
+// document, is a [BodyError].
 func decodeDocument(resp *http.Response, into any) error {
-	return json.NewDecoder(io.LimitReader(resp.Body, maxDocumentBytes)).Decode(into)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDocumentBytes+1))
+	if err != nil {
+		return err
+	}
+
+	if len(body) > maxDocumentBytes {
+		return &BodyError{Size: len(body), Err: errDocumentTooLarge}
+	}
+
+	err = json.Unmarshal(body, into)
+	if err != nil {
+		return &BodyError{Size: len(body), Err: err}
+	}
+
+	return nil
 }
 
 func (c *Client) post(ctx context.Context, path string, payload any) (*http.Response, error) {
@@ -580,7 +701,7 @@ func (c *Client) common(resp *http.Response, call string) error {
 	case http.StatusUnprocessableEntity:
 		return ErrInvalidRequest
 	default:
-		return fmt.Errorf("registry: %s returned %d", call, resp.StatusCode)
+		return &StatusError{Call: call, Status: resp.StatusCode}
 	}
 }
 

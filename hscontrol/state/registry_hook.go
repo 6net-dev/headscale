@@ -149,11 +149,13 @@ func (s *State) recordRegistration(
 	}
 
 	// context.Background rather than a request context: what is being
-	// bounded here is a database transaction the head has open, and
-	// [registry.Client] already deadlines the call at five seconds for
-	// exactly that reason. A client that hangs up mid-registration must
-	// not leave the head and Gentility disagreeing about whether the node
-	// exists.
+	// bounded here is a database transaction the head has open, and the
+	// call is already bounded for exactly that reason. It waits five
+	// seconds at the most for the head's budget of calls, and
+	// [registry.Client] then deadlines the call itself at five, so the
+	// transaction is held open for ten seconds at the most. A client that
+	// hangs up mid-registration must not leave the head and Gentility
+	// disagreeing about whether the node exists.
 	world, err := s.registry.Registered(context.Background(), registry.Registration{
 		PreauthKeyID: strconv.FormatUint(params.PreAuthKey.ID, 10),
 		NodeKey:      params.NodeKey.String(),

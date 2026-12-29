@@ -5,11 +5,17 @@ import (
 	"errors"
 	"math/rand/v2"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/mapper"
 	"github.com/juanfont/headscale/hscontrol/registry"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/rs/zerolog/log"
 )
 
@@ -32,10 +38,19 @@ const (
 	// otherwise have every head writing its state volume per event.
 	//
 	// What a throttled write costs on a crash is a replay of at most a
-	// second of the stream, and a replay is free: applying an event twice
-	// invalidates a cache entry that is already invalid and sends a node an
-	// update it already had.
+	// second of the stream, and a replay is free: an event whose revision
+	// the head already holds is read by nobody and wakes nobody.
 	registrySaveInterval = time.Second
+
+	// registryRefusedAfter is how long the registry may refuse the stream
+	// before the head says so at Error, and registryRefusedEvery how often
+	// it says so again.
+	registryRefusedAfter = 30 * time.Second
+	registryRefusedEvery = time.Minute
+
+	// registryStopWait is how long a shutdown waits for the runner to
+	// write its cache.
+	registryStopWait = 5 * time.Second
 
 	// registryReportInterval throttles the REPORT of a cache that will not
 	// save. The save itself is attempted every time; what is bounded here
@@ -44,24 +59,59 @@ const (
 	registryReportInterval = time.Minute
 )
 
-// worldCache is the head's cached Worlds as the change-stream runner drives
+// registryFeedDownSince is when the change stream was last lost, in Unix
+// nanoseconds, and zero while it is connected. The gauge below is read from
+// it at scrape time, so it rises by itself while nothing happens.
+var registryFeedDownSince atomic.Int64
+
+var registryFeedDown = promauto.NewGaugeFunc(prometheus.GaugeOpts{
+	Namespace: prometheusNamespace,
+	Name:      "registry_feed_down_seconds",
+	Help: "seconds since the registry's change stream last answered; " +
+		"zero while it is connected, and on a head with no registry",
+}, func() float64 {
+	since := registryFeedDownSince.Load()
+	if since == 0 {
+		return 0
+	}
+
+	return time.Since(time.Unix(0, since)).Seconds()
+})
+
+// worldCache is the head's held Worlds as the change-stream runner drives
 // them. [mapper.Batcher] is the implementation; it is an interface here
-// because the runner's whole job is the ORDER it does these in — refresh
-// before serve — and that is worth asserting without a control plane behind
-// it.
+// because the runner's whole job is the ORDER it does these in, and that is
+// worth asserting without a control plane behind it.
 type worldCache interface {
-	// RefreshWorlds opens a refresh generation and reads every cached
-	// World again, so nothing cached over a connection that has since
-	// dropped can be served.
-	RefreshWorlds(ctx context.Context)
+	// WorldChanged is what an event on the stream means: this node's
+	// World is at this revision now. The cache reads it and wakes the
+	// node; the runner does neither.
+	WorldChanged(nodeID types.NodeID, revision int64)
 
-	// InvalidateWorld forgets one node's World, which is what an event on
-	// the stream means.
-	InvalidateWorld(nodeID types.NodeID)
+	// SweepWorlds marks every held World, and every node named, as owing
+	// a read, and returns at once. SweepSettled says whether the registry
+	// has since answered about all of them.
+	SweepWorlds(nodes []types.NodeID)
+	SweepSettled() bool
 
-	// SnapshotWorlds and LoadWorlds are the two halves of the disk cache.
-	SnapshotWorlds() map[types.NodeID]*registry.World
-	LoadWorlds(worlds map[types.NodeID]*registry.World)
+	// FeedConnected is told when the stream connects and when it ends,
+	// and FeedLine of every line it delivers, heartbeats included.
+	FeedConnected(connected bool)
+	FeedLine()
+
+	// SnapshotWorlds and LoadWorlds are the two halves of the disk cache:
+	// the Worlds held, and what is known of the nodes whose Worlds are not
+	// current.
+	SnapshotWorlds() (map[types.NodeID]*registry.World, mapper.WorldMarks)
+	LoadWorlds(worlds map[types.NodeID]*registry.World, marks mapper.WorldMarks)
+
+	// WorldsUnsaved is signalled when what SnapshotWorlds answers has
+	// changed without an event: a read landed, a node was closed.
+	WorldsUnsaved() <-chan struct{}
+
+	// KeepWorlds drops what is held about every node that is not one of
+	// these and that the cache holds no World for.
+	KeepWorlds(nodes []types.NodeID)
 }
 
 // changeStream is Gentility as the runner uses it: one long-lived
@@ -78,20 +128,24 @@ type changeStream interface {
 //
 // An event names a node and a revision, and nothing else: the World itself is
 // fetched back by head node id, because a payload here would be a second,
-// unordered copy of a stream whose only value is that it is ordered. So
-// applying one is two moves — forget that node's cached World, and wake that
-// node — and it is idempotent, which is what makes a replayed cursor free.
+// unordered copy of a stream whose only value is that it is ordered. Applying
+// one is a single move — tell the cache the node is at that revision — and it
+// is idempotent, which is what makes a replayed cursor free: a revision the
+// cache already holds is read by nobody and wakes nobody.
 //
-// The wake is [change.FullSelf], targeted at the one node the event names. The
-// v0 listener sent [change.FullUpdate] on any change, which woke every device
-// on the head for a document that had moved for one of them. Targeted updates
-// are a design §8 prerequisite.
+// The read and the wake are the cache's. It reads the one node the event
+// names, keeps serving the node's last World until the read lands, and wakes
+// that node then. The runner used to forget the World and wake the node at
+// once, which made every map built before the read landed a read of its own.
 //
 // # What a reconnect means
 //
 // A valid cursor resumes the feed without a sweep. A cold start, horizon gap,
-// or unusable event records a sweep obligation. Reconnect attempts that sweep,
-// keeping unresolved nodes and the obligation without blocking event delivery.
+// or unusable event records a sweep obligation, which the next connect hands
+// to the cache: every node is marked as owing a read, and the cache reads them
+// under its own pace. Nothing here waits for it, so an event is never held up
+// behind a sweep, and the obligation stays recorded until the registry has
+// answered about every node.
 //
 // # What being cut off means
 //
@@ -101,12 +155,15 @@ type changeStream interface {
 // design §4 makes and measures rather than a gap. It survives a restart
 // because the cache is on disk.
 type registryRunner struct {
-	stream       changeStream
-	worlds       worldCache
-	change       func(...change.Change)
-	path         string
-	remove       func(types.NodeID) error
-	refreshNodes func(context.Context) error
+	stream changeStream
+	worlds worldCache
+	path   string
+	remove func(types.NodeID) error
+
+	// nodes is every node registered on this head, which a sweep has to
+	// cover as well as every World held: a removal may have been missed for
+	// a node the head holds no World for.
+	nodes func() []types.NodeID
 
 	// backoff and backoffMax bound the reconnect wait; saveEvery throttles
 	// the cache file. Fields rather than constants so a test can wind them
@@ -115,12 +172,19 @@ type registryRunner struct {
 	backoffMax time.Duration
 	saveEvery  time.Duration
 
-	// cursor is the last seq applied, nil for a head that has none. Every
-	// field below here is touched only from run's own goroutine —
-	// [registry.ChangeHandler] promises both callbacks are made on the
-	// goroutine that called Changes — so none of them is locked.
+	// mu guards the fields from here to reportEvery. They are changed on
+	// run's own goroutine — [registry.ChangeHandler] promises both
+	// callbacks are made on the goroutine that called Changes — and read
+	// by [registryRunner.follow], which writes the file when a read lands.
+	mu sync.Mutex
+
+	// cursor is the last seq applied, nil for a head that has none.
 	cursor    *int64
 	sweepOwed bool
+
+	// sweeping says the owed sweep has been handed to the cache and is not
+	// yet known to have settled.
+	sweeping bool
 
 	// dirty is a cursor the throttle has not written yet; savedAt is when
 	// the file was last written.
@@ -136,23 +200,35 @@ type registryRunner struct {
 	// reportEvery is [registryReportInterval] as a field, so a test can
 	// separate "throttled" from "never happened".
 	reportEvery time.Duration
+
+	// The fields below are touched only from run's own goroutine.
+	//
+	// refusedSince is when the registry first refused the stream, having
+	// not given it since; refusedSaid is when that was last said at Error.
+	// refusedAfter and refusedEvery are how long a refusal lasts before it
+	// is said and how often it is said again. See [registryRunner.refusal].
+	refusedSince time.Time
+	refusedSaid  time.Time
+	refusedAfter time.Duration
+	refusedEvery time.Duration
 }
 
 func newRegistryRunner(
 	stream changeStream,
 	worlds worldCache,
-	changeFn func(...change.Change),
 	path string,
 ) *registryRunner {
 	return &registryRunner{
 		stream:      stream,
 		worlds:      worlds,
-		change:      changeFn,
 		path:        path,
 		backoff:     registryReconnectDelay,
 		backoffMax:  registryReconnectMax,
 		saveEvery:   registrySaveInterval,
 		reportEvery: registryReportInterval,
+
+		refusedAfter: registryRefusedAfter,
+		refusedEvery: registryRefusedEvery,
 	}
 }
 
@@ -162,6 +238,30 @@ func newRegistryRunner(
 func (r *registryRunner) run(ctx context.Context) {
 	wait := r.backoff
 
+	registryFeedDownSince.Store(time.Now().UnixNano())
+
+	following := make(chan struct{})
+
+	go func() {
+		defer close(following)
+
+		r.follow(ctx)
+	}()
+
+	// Whatever happens, the file is written as the runner stops, throttle
+	// or no throttle: the next thing to happen is a restart, and a head
+	// that starts on a file a second old starts on Worlds a second old.
+	defer func() {
+		<-following
+
+		r.mu.Lock()
+		defer r.mu.Unlock()
+
+		r.dirty = true
+		r.savedAt = time.Time{}
+		r.save()
+	}()
+
 	for ctx.Err() == nil {
 		connected := false
 
@@ -169,17 +269,20 @@ func (r *registryRunner) run(ctx context.Context) {
 			Connected: func() error {
 				connected = true
 
-				if r.cursor == nil {
-					r.sweepOwed = true
-				}
+				registryFeedDownSince.Store(0)
+				r.given()
+				r.worlds.FeedConnected(true)
 
-				if r.sweepOwed {
-					refreshErr := r.refresh(ctx)
-					if refreshErr != nil {
-						log.Warn().Err(refreshErr).Msg("registry sweep incomplete; retry owed on reconnect")
-					} else {
-						r.sweepOwed = false
-					}
+				r.mu.Lock()
+				defer r.mu.Unlock()
+
+				r.sweep()
+
+				// Entries for ids this head has no node for are
+				// dropped here, which is at least as often as the
+				// registry ends the stream.
+				if r.nodes != nil {
+					r.worlds.KeepWorlds(r.nodes())
 				}
 
 				// Persist recovery state even when no event moves the cursor.
@@ -188,17 +291,31 @@ func (r *registryRunner) run(ctx context.Context) {
 
 				return nil
 			},
-			Changed: r.apply,
+			Changed: func(c registry.Change) error {
+				r.mu.Lock()
+				defer r.mu.Unlock()
+
+				return r.apply(c)
+			},
+			Line: r.worlds.FeedLine,
 		})
 
-		// Whatever ended the stream, the cursor the throttle was
-		// holding is written now: the next thing to happen may be a
-		// restart.
-		r.save()
+		r.worlds.FeedConnected(false)
+
+		if connected {
+			registryFeedDownSince.Store(time.Now().UnixNano())
+		}
 
 		if ctx.Err() != nil {
 			return
 		}
+
+		// Whatever ended the stream, the cursor the throttle was
+		// holding is written now: the next thing to happen may be a
+		// restart.
+		r.mu.Lock()
+		r.save()
+		r.mu.Unlock()
 
 		if connected {
 			// The connection worked; whatever ended it, the next
@@ -214,18 +331,65 @@ func (r *registryRunner) run(ctx context.Context) {
 			// a fault rather than a compaction, and reconnecting
 			// on it in a tight loop would be this head hammering a
 			// registry that is already unhappy.
-			if r.behindHorizon(err) {
+			r.mu.Lock()
+			retry := r.behindHorizon(err)
+			r.mu.Unlock()
+
+			if retry {
 				continue
 			}
 		}
 
 		r.report(err)
+		r.refusal(err, connected)
 
-		if !sleep(ctx, jitter(wait)) {
+		if !r.pause(ctx, jitter(wait)) {
 			return
 		}
 
 		wait = min(wait*2, r.backoffMax)
+	}
+}
+
+// follow writes the cache file when the cache says that what it holds has
+// changed and no event said so: a read landed, a node was closed.
+//
+// # Why the file follows the reads
+//
+// An event writes the file with the node's last World and the mark that it
+// is owed a read. If nothing wrote it again when the read landed, the file
+// would hold the World from before the change until the next event or the
+// next connect, which is up to the fifteen minutes the registry keeps a
+// stream. A head restarted in that time would start on the World the read had
+// already replaced, and if the registry could not then be asked it would
+// serve it: a path taken away, and enforced as taken away, given back by a
+// restart. So a landed read reaches the file within [registrySaveInterval],
+// and so does a node being closed.
+func (r *registryRunner) follow(ctx context.Context) {
+	unsaved := r.worlds.WorldsUnsaved()
+
+	var again <-chan time.Time
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-unsaved:
+		case <-again:
+		}
+
+		again = nil
+
+		r.mu.Lock()
+		r.dirty = true
+		left := r.saveEvery - time.Since(r.savedAt)
+		r.save()
+		throttled := r.dirty && left > 0
+		r.mu.Unlock()
+
+		if throttled {
+			again = time.After(left)
+		}
 	}
 }
 
@@ -236,6 +400,21 @@ func (r *registryRunner) apply(c registry.Change) error {
 		r.deferSweep(c.Seq)
 		return nil
 	}
+
+	// A change to a node the registry has not yet had registered: it has
+	// no id on this head, so there is no node here for the event to be
+	// about, and nothing was missed. When the node registers, the
+	// registration answers with its World.
+	if c.HeadNodeID == "" {
+		log.Debug().Int64("seq", c.Seq).Msg("registry event names no node on this head; skipped")
+
+		r.cursor = &c.Seq
+		r.dirty = true
+		r.save()
+
+		return nil
+	}
+
 	nodeID, err := strconv.ParseUint(c.HeadNodeID, 10, 64)
 	if err != nil {
 		log.Warn().Err(err).Int64("seq", c.Seq).Msg("registry event has invalid node id; sweep owed")
@@ -246,8 +425,7 @@ func (r *registryRunner) apply(c registry.Change) error {
 
 	switch c.Kind {
 	case "", "world":
-		r.worlds.InvalidateWorld(types.NodeID(nodeID))
-		r.change(change.FullSelf(types.NodeID(nodeID)))
+		r.worlds.WorldChanged(types.NodeID(nodeID), c.WorldRevision)
 	case "removed":
 		if r.remove == nil {
 			return errRegistryRemovalUnconfigured
@@ -268,24 +446,95 @@ func (r *registryRunner) apply(c registry.Change) error {
 
 func (r *registryRunner) deferSweep(seq int64) {
 	r.sweepOwed = true
+	r.sweeping = false
 	r.cursor = &seq
 	r.dirty = true
 	r.save()
 }
 
-func (r *registryRunner) refresh(ctx context.Context) error {
-	var sweepErr error
-	if r.refreshNodes != nil {
-		sweepErr = r.refreshNodes(ctx)
+// sweep hands an owed sweep to the cache, once, and takes the obligation off
+// when the cache says the registry has answered about every node.
+//
+// A head with no cursor owes one on every connect: it asked for the tail, so
+// whatever happened between the last stream and this one was never sent to it.
+// A sweep still unsettled from an earlier connect is left to run rather than
+// started again, since every node in it is still marked and still being read.
+func (r *registryRunner) sweep() {
+	if r.cursor == nil {
+		r.sweepOwed = true
+		r.sweeping = false
 	}
 
-	r.worlds.RefreshWorlds(ctx)
+	r.settle()
 
-	return sweepErr
+	if !r.sweepOwed || r.sweeping {
+		return
+	}
+
+	var nodes []types.NodeID
+	if r.nodes != nil {
+		nodes = r.nodes()
+	}
+
+	r.worlds.SweepWorlds(nodes)
+	r.sweeping = true
 }
 
-// deleteRegistryNode is shared by the DELETE API and durable feed. Removing
-// cached state and notifying the batcher happen only after durable deletion.
+// settle takes the sweep obligation off once the sweep handed to the cache
+// has been answered in full.
+func (r *registryRunner) settle() {
+	if r.sweepOwed && r.sweeping && r.worlds.SweepSettled() {
+		r.sweepOwed = false
+		r.sweeping = false
+		r.dirty = true
+	}
+}
+
+// followRegistry wires the head to its registry and answers the runner that
+// follows the change stream, not yet started. It is one function so that what
+// [Headscale.Serve] runs is what a test of the wiring runs.
+//
+// The callbacks: a registration and a rotation are recorded before the head
+// commits either (design §4 channels 3 and 4). They have a client of their
+// own, because these are short calls made from inside an open database
+// transaction and the deadline that belongs on them is nothing like the
+// stream's.
+//
+// Every call either client makes is counted against what the head allows
+// itself of the registry, beside the reads of Worlds:
+// [mapper.Batcher.AdmitRegistryCall].
+func (h *Headscale) followRegistry() *registryRunner {
+	counted := registry.WithAdmission(h.mapBatcher.AdmitRegistryCall)
+
+	h.state.SetRegistryHook(state.NewRegistryHook(
+		registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer, counted),
+		h.mapBatcher.SeedWorld,
+	))
+
+	runner := newRegistryRunner(
+		registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer, counted),
+		h.mapBatcher,
+		h.cfg.RegistryCachePath,
+	)
+	runner.remove = h.deleteRegistryNode
+	runner.nodes = h.registeredNodes
+
+	// A World read answered "removed" is the registry saying what the
+	// feed's removed event says, by another road.
+	h.mapBatcher.OnWorldRemoved(func(id types.NodeID) {
+		err := h.deleteRegistryNode(id)
+		if err != nil {
+			log.Warn().Err(err).Uint64("node.id", id.Uint64()).
+				Msg("could not delete a node the registry says is removed; the feed or a sweep will try again")
+		}
+	})
+
+	return runner
+}
+
+// deleteRegistryNode is shared by the DELETE API, the durable feed, and a
+// World read answered that the node is removed. Removing held state and
+// notifying the batcher happen only after durable deletion.
 func (h *Headscale) deleteRegistryNode(id types.NodeID) error {
 	if node, ok := h.state.GetNodeByID(id); ok {
 		removed, err := h.state.DeleteNode(node)
@@ -293,46 +542,28 @@ func (h *Headscale) deleteRegistryNode(id types.NodeID) error {
 			return err
 		}
 
-		h.mapBatcher.InvalidateWorld(id)
+		h.mapBatcher.ForgetWorld(id)
 		h.Change(removed)
 	} else {
-		h.mapBatcher.InvalidateWorld(id)
+		h.mapBatcher.ForgetWorld(id)
 		h.Change(change.NodeRemoved(id))
 	}
 
 	return nil
 }
 
-// Refresh registered identities as well as cached Worlds. A cursor below the
-// compaction floor may have missed removal while the node had no cached World.
-func (h *Headscale) refreshRegistryNodes(ctx context.Context, client *registry.Client) error {
-	limit := h.cfg.RegistryRefreshTimeout
-	if limit <= 0 {
-		limit = types.DefaultRegistryRefreshTimeout
+// registeredNodes is every node on this head, for a sweep to cover. A cursor
+// below the compaction floor may have missed a removal while the node had no
+// held World, so the sweep reads the registered nodes as well as the held ones.
+func (h *Headscale) registeredNodes() []types.NodeID {
+	nodes := h.state.ListNodes()
+	ids := make([]types.NodeID, 0, nodes.Len())
+
+	for _, node := range nodes.All() {
+		ids = append(ids, node.ID())
 	}
 
-	ctx, cancelSweep := context.WithTimeout(ctx, limit)
-	defer cancelSweep()
-
-	var failures error
-
-	for _, node := range h.state.ListNodes().All() {
-		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_, err := client.World(readCtx, registry.NodeID(node.ID().Uint64()))
-
-		cancel()
-
-		if errors.Is(err, registry.ErrRemoved) {
-			err = h.deleteRegistryNode(node.ID())
-		}
-
-		if err != nil && !errors.Is(err, registry.ErrNotRendered) {
-			log.Warn().Err(err).Uint64("node.id", node.ID().Uint64()).Msg("registry sweep could not reconcile node; retained for retry")
-			failures = errors.Join(failures, err)
-		}
-	}
-
-	return failures
+	return ids
 }
 
 // behindHorizon clears a cursor below what Gentility still holds: the events it
@@ -363,6 +594,7 @@ func (r *registryRunner) behindHorizon(err error) bool {
 
 	r.cursor = nil
 	r.sweepOwed = true
+	r.sweeping = false
 	r.dirty = true
 	r.save()
 
@@ -394,16 +626,21 @@ func (r *registryRunner) restore() {
 
 	r.cursor = cache.Cursor
 	r.sweepOwed = cache.SweepOwed || cache.Cursor == nil
-	r.worlds.LoadWorlds(cache.worldsByNodeID())
+	r.worlds.LoadWorlds(cache.worldsByNodeID(), cache.marks())
 }
 
-// save writes the cursor and the cache, at most once every saveEvery.
+// save writes the cursor and the cache, at most once every saveEvery. Called
+// with mu held.
 func (r *registryRunner) save() {
 	if !r.dirty || time.Since(r.savedAt) < r.saveEvery {
 		return
 	}
 
-	cache := registryCacheOf(r.worlds.SnapshotWorlds(), r.cursor)
+	r.settle()
+
+	worlds, marks := r.worlds.SnapshotWorlds()
+
+	cache := registryCacheOf(worlds, marks, r.cursor)
 	cache.SweepOwed = r.sweepOwed
 
 	err := saveRegistryCache(r.path, cache)
@@ -473,6 +710,96 @@ func (r *registryRunner) report(err error) {
 		log.Warn().Err(err).Msg("registry change stream went idle; reconnecting")
 	default:
 		log.Warn().Err(err).Msg("registry change stream failed; reconnecting")
+	}
+}
+
+// feedRefused says whether what ended an attempt at the stream was an answer:
+// the registry, or whatever stands in its place, was there and did not give
+// the stream. A connection nobody took and a stream that ended are not that.
+func feedRefused(err error) bool {
+	var status *registry.StatusError
+
+	return errors.Is(err, registry.ErrRateLimited) ||
+		errors.Is(err, registry.ErrUnauthorized) ||
+		errors.As(err, &status)
+}
+
+// refusal notes whether the registry is refusing the stream.
+//
+// # A refused stream is said out loud
+//
+// A head with no stream is told of no change. It goes on reading each World
+// once a minute, but if the registry is refusing those reads as well, a node
+// that changed keeps the World this head last held for as long as the
+// refusals last: nothing names it, so no grace runs for it. Closing
+// every node instead would turn a limiter's fault into a whole outage, and is
+// not done. What is done is to say so, at Error, once the refusal has lasted
+// [registryRefusedAfter] and again every [registryRefusedEvery], because an
+// operator has to be the one to end it.
+//
+// A registry that is away is not this: the stream's ordinary Warn covers it,
+// and nothing it would have said is being withheld by a registry that is up.
+func (r *registryRunner) refusal(err error, connected bool) {
+	if connected || !feedRefused(err) {
+		r.refusedSince = time.Time{}
+		r.refusedSaid = time.Time{}
+
+		return
+	}
+
+	if r.refusedSince.IsZero() {
+		r.refusedSince = time.Now()
+	}
+}
+
+// given is the stream connecting: whatever refusal there was is over.
+func (r *registryRunner) given() {
+	if !r.refusedSaid.IsZero() {
+		log.Info().
+			Dur("refused.for", time.Since(r.refusedSince)).
+			Msg("the registry gave the change stream again")
+	}
+
+	r.refusedSince = time.Time{}
+	r.refusedSaid = time.Time{}
+}
+
+// refusalDue is how long until the refusal has to be said, and false when
+// there is none to say.
+func (r *registryRunner) refusalDue() (time.Duration, bool) {
+	if r.refusedSince.IsZero() {
+		return 0, false
+	}
+
+	at := r.refusedSince.Add(r.refusedAfter)
+	if !r.refusedSaid.IsZero() {
+		at = r.refusedSaid.Add(r.refusedEvery)
+	}
+
+	return max(time.Until(at), 0), true
+}
+
+// pause waits out the reconnect delay, and says a refusal that falls due
+// inside it rather than when the next attempt happens to be made: the delay
+// grows to a minute, and the line would be late by as much.
+func (r *registryRunner) pause(ctx context.Context, d time.Duration) bool {
+	for {
+		due, refused := r.refusalDue()
+		if !refused || due >= d {
+			return sleep(ctx, d)
+		}
+
+		if !sleep(ctx, due) {
+			return false
+		}
+
+		d -= due
+		r.refusedSaid = time.Now()
+
+		log.Error().
+			Dur("refused.for", time.Since(r.refusedSince)).
+			Msg("the registry is refusing the change stream; this head is told of no change, " +
+				"and changes wait until the stream is given or each node is read")
 	}
 }
 

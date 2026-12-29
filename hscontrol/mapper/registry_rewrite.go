@@ -1,14 +1,12 @@
 package mapper
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/netip"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/registry"
@@ -20,36 +18,16 @@ import (
 )
 
 const (
-	// registrySelfTimeout bounds the fetch of the node's OWN World, the
-	// document this map is being rewritten from. Nothing can be sent
-	// without it.
+	// registrySelfTimeout is how long a map build waits for the read of the
+	// node's OWN World, where it waits at all. See [worldEntry.demands].
 	registrySelfTimeout = 3 * time.Second
 
-	// registryPeerTimeout is what each peer gets, on a context of its own.
-	// One deadline shared across a build would hand the last peer in a
-	// large netmap whatever the peers before it left over, so a single slow
+	// registryPeerTimeout is what each peer gets, a wait of its own. One
+	// deadline shared across a build would hand the last peer in a large
+	// netmap whatever the peers before it left over, so a single slow
 	// answer would silently drop the tail of the list — and which peers
 	// those were would depend on the order they happened to be in.
 	registryPeerTimeout = 2 * time.Second
-
-	// defaultWorldTTL is how long a cached World is believed without asking
-	// again. The change stream is what SHOULD invalidate an entry (B6, via
-	// [Batcher.InvalidateWorld]); the TTL is the floor under a stream that
-	// is down, so a cache cannot quietly serve a document that moved an
-	// hour ago.
-	defaultWorldTTL = 60 * time.Second
-
-	// worldRefreshWorkers is how many Worlds a reconnect sweep reads at
-	// once. The sweep runs inside the change stream's Connected callback,
-	// which no event may be served past, so a serial sweep of a large
-	// installation is a stream that stays silent for as long as it takes —
-	// and against a Gentility that is answering slowly, that is
-	// nodes × [registryPeerTimeout].
-	//
-	// Eight rather than one-per-node: this is one head's own read amplifier
-	// pointed at one Gentility, and a sweep that opened a connection per
-	// cached node would recover from a blip by causing an outage.
-	worldRefreshWorkers = 8
 )
 
 // registryRewriteWithheld counts the map responses the rewrite refused to let
@@ -62,21 +40,6 @@ var registryRewriteWithheld = promauto.NewCounter(prometheus.CounterOpts{
 	Name:      "registry_rewrite_withheld_total",
 	Help:      "total count of map responses withheld because no sealed world could be applied",
 })
-
-// cachedWorld is one remembered document, when it was read, and which
-// connection to Gentility it was read for. A copy of something that moves is
-// only as good as its age — and, on this channel, only as good as the
-// connection it was read over.
-type cachedWorld struct {
-	world *registry.World
-	at    time.Time
-
-	// gen is the refresh generation the entry was last READ FOR, which a
-	// failed read counts towards as much as a successful one. See
-	// [mapper.beginWorldRefresh] for what the generation buys and
-	// [mapper.peerWorld] for why a failure stamps it.
-	gen uint64
-}
 
 // peerFate is what one round of the rewrite can say about one peer.
 type peerFate int
@@ -102,18 +65,21 @@ const (
 // every outbound MapResponse. The wire head stays authoritative for
 // transport (endpoints, disco keys, online).
 //
-// Fail-closed: on registry errors the last known world for the node is
-// used; with no cached world the response is withheld entirely — a
-// stale-but-sealed netmap beats a fresh one that violates the org
-// seam.
+// Fail-closed: a map is built from the World the head holds for the node, and
+// with none held the response is withheld entirely — a stale-but-sealed netmap
+// beats a fresh one that violates the org seam. The registry is not asked here:
+// [worldStore] reads a node when the change stream names it, and a registry
+// that cannot be reached leaves the node served as last seen. What is held, and
+// what each state of it serves, is [mapper.fetchWorld]'s to say.
 //
 // The exception is a node the registry says is removed
 // ([registry.ErrRemoved]): that is an answer and not an error, so its response
-// is withheld whatever is cached. It is not counted in
+// is withheld whatever was held. It is not counted in
 // [registryRewriteWithheld], whose rise means a registry this head cannot use.
 // A live stream keeps its last netmap, and a new one fails after the node has
 // connected, so the node can show online for about ten seconds a retry. Both
-// end when the removed event or the sweep deletes the node.
+// end when the node is deleted, which the removed event, a sweep, or the read
+// that was answered "removed" does.
 //
 // # What "withheld" means to the node
 //
@@ -154,7 +120,7 @@ const (
 // can reach is a peer this node is never told about, and there is no second
 // place where a peer's identity is written down.
 func (m *mapper) rewriteFromRegistry(nodeID types.NodeID, resp *tailcfg.MapResponse) error {
-	if m.regClient == nil || resp == nil {
+	if m.worlds == nil || resp == nil {
 		return nil
 	}
 
@@ -246,132 +212,75 @@ func (m *mapper) reportBaseDomain(rendered, configured string) {
 	})
 }
 
-// fetchWorld reads a node's own World fresh, because it is the document this
-// map is being rewritten from. A registry that cannot be reached degrades to
-// the last World seen for that node; a node with no cached World has no
-// document to be sealed against, and the caller withholds the response.
+// fetchWorld is a node's own World, the document this map is being rewritten
+// from, as the head holds it. Nothing is asked of the registry here except for
+// a node the head has never verified a World for ([worldEntry.demands]), and
+// for one with nothing to be served ([worldStore.own]).
 //
-// Of the ways the registry says there is no World, only removal is refused
-// whatever is cached, because only removal is authority to withhold a node's
-// own map: an unrecognised 404 can come from something that is not the
-// registry's answer about the node, and a 409 is waited out. [mapper.peerWorld]
-// treats all three alike. The difference is deliberate: hiding a peer is the
-// cautious act, and for a node's own map it is keeping it sealed as last seen.
+// What is held decides the map:
+//
+//   - A World, current or last seen: served. A node the registry cannot be
+//     reached about is served as last seen for as long as that lasts.
+//   - A World the registry has refused past the grace, or says is no longer
+//     there (unknown, nothing rendered): the node is CLOSED. It is sent its own
+//     addresses and names with no peers and no filters, so nothing passes.
+//   - Removed, a shape this head cannot enforce, or nothing held at all: the
+//     response is withheld and the node keeps the netmap it has. Only removal
+//     and an unknown shape withhold a map that could have been closed instead:
+//     a removed node is about to be deleted, and a document this head cannot
+//     read is one it cannot say is empty.
 func (m *mapper) fetchWorld(nodeID types.NodeID) (*registry.World, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), registrySelfTimeout)
-	defer cancel()
+	held := m.worlds.own(nodeID, registrySelfTimeout)
 
-	world, err := m.regClient.World(ctx, registry.NodeID(nodeID.Uint64()))
-	if err == nil {
-		if verr := supportedWorld(world); verr != nil {
-			return nil, verr
+	switch {
+	case errors.Is(held.none, registry.ErrRemoved), errors.Is(held.none, errUnsupportedWorld):
+		return nil, fmt.Errorf("withholding the map of node %d: %w", nodeID, held.none)
+	case held.world == nil && held.none != nil:
+		return nil, fmt.Errorf("registry has no world for node %d: %w", nodeID, held.none)
+	case held.world == nil:
+		err := held.err
+		if err == nil {
+			err = errWorldUnread
 		}
 
-		m.cacheWorld(nodeID, world)
-
-		return world, nil
-	}
-
-	if errors.Is(err, registry.ErrRemoved) {
-		m.invalidateWorld(nodeID)
-
-		return nil, fmt.Errorf("withholding the map of node %d: %w", nodeID, err)
-	}
-
-	cached, _ := m.cachedWorld(nodeID)
-	if cached == nil {
 		return nil, fmt.Errorf("registry unreachable and no cached world for node %d: %w", nodeID, err)
+	case held.none != nil, held.closed:
+		// Not an error: "nothing here" is the registry's answer, and a
+		// node told so is served its own addresses and nothing else.
+		return closedWorld(held.world), nil //nolint:nilerr
+	default:
+		return held.world, nil
 	}
-
-	log.Warn().
-		Err(err).
-		Uint64("node.id", nodeID.Uint64()).
-		Msg("registry world fetch failed; serving cached world")
-
-	return cached, nil
 }
 
-// peerWorld reads a peer's World, cache first: a map build touches every peer
-// and the change stream keeps the cache current, so a fetch per peer per map
-// would be the same document asked for over and over. A cached entry past its
-// TTL is re-read, and stood in for only if the read fails.
+// peerWorld is a peer's World as the head holds it. Like [mapper.fetchWorld]
+// it asks the registry nothing, except for a peer never verified.
 //
 // # A refusal and an outage are different facts
 //
 // Gentility saying there is no World here ([answered]) is an ANSWER, and the
 // peer is dropped and the drop announced. A read that did not complete — a
-// timeout, a 5xx, a 429 — is not an answer at all: with a cached document the
+// timeout, a 5xx, a 429 — is not an answer at all: with a document held the
 // peer is served as last seen, and with none this round says nothing about it.
 // Treating the second as the first would have every registry hiccup tell every
 // client that its peers had been revoked, and a netmap rebuilt from a lie is
 // worse than one rebuilt late.
 //
-// # What an answer waits for
-//
-// A fresh entry is served without asking, so with a registry that can be
-// reached an answer is heard within [defaultWorldTTL] of the entry's age, and
-// only when something reads the World. A drop therefore reaches a viewer at its
-// next map build after the entry ages out; nothing here wakes it. The removed
-// event is the prompt path and this is the backstop. A dropped node has no
-// entry, so each read of it asks again until the event or the sweep deletes it.
+// A peer whose World the change stream has named and the head has not yet read
+// is served as last seen too. It is not left out: leaving a peer out of a full
+// map is a removal as far as the client is concerned, and a peer cut off for a
+// read that was refused is a device cut off for nothing.
 func (m *mapper) peerWorld(nodeID types.NodeID) (*registry.World, peerFate) {
-	cached, fresh := m.cachedWorld(nodeID)
-	if fresh {
-		return cached, peerKnown
-	}
+	held := m.worlds.view(nodeID, registryPeerTimeout)
 
-	ctx, cancel := context.WithTimeout(context.Background(), registryPeerTimeout)
-	defer cancel()
-
-	world, err := m.regClient.World(ctx, registry.NodeID(nodeID.Uint64()))
-	if err != nil {
-		if answered(err) {
-			log.Info().
-				Err(err).
-				Uint64("peer.id", nodeID.Uint64()).
-				Msg("registry has no world for peer; dropping it from the netmap")
-
-			m.invalidateWorld(nodeID)
-
-			return nil, peerRefused
-		}
-
-		if cached != nil {
-			log.Warn().
-				Err(err).
-				Uint64("peer.id", nodeID.Uint64()).
-				Msg("registry world fetch failed for peer; serving it as last seen")
-
-			// Stamped as read for this connection, though nothing was
-			// read: this IS the answer for as long as the outage
-			// lasts, and leaving it unstamped would have every
-			// subsequent build re-ask a Gentility that is not there.
-			m.keepWorld(nodeID)
-
-			return cached, peerKnown
-		}
-
-		log.Warn().
-			Err(err).
-			Uint64("peer.id", nodeID.Uint64()).
-			Msg("registry world fetch failed for peer and none is cached; saying nothing about it")
-
-		return nil, peerUnreached
-	}
-
-	if err := supportedWorld(world); err != nil {
-		// A shape this head cannot enforce is a refusal rather than an
-		// outage: reading it again would answer the same.
-		log.Warn().Err(err).Uint64("peer.id", nodeID.Uint64()).Msg("dropping peer")
-
-		m.invalidateWorld(nodeID)
-
+	switch {
+	case held.none != nil:
 		return nil, peerRefused
+	case held.world == nil:
+		return nil, peerUnreached
+	default:
+		return held.world, peerKnown
 	}
-
-	m.cacheWorld(nodeID, world)
-
-	return world, peerKnown
 }
 
 // supportedWorld refuses a renderer version this head was not built against.
@@ -386,267 +295,13 @@ func supportedWorld(world *registry.World) error {
 	}
 }
 
+// errWorldUnread is a node with no World held whose first read has not been
+// answered inside the time a map build waits for it.
+var errWorldUnread = errors.New("registry: world read not yet answered")
+
 // errUnsupportedWorld is an ANSWER rather than an outage: reading the document
 // again would return the same shape.
 var errUnsupportedWorld = errors.New("registry: unsupported renderer version")
-
-// cachedWorld returns the remembered World and whether it may be served as it
-// stands: read for THIS connection to Gentility, and still inside its TTL. A
-// stale entry is still returned — it is what a failed re-read falls back on.
-func (m *mapper) cachedWorld(nodeID types.NodeID) (*registry.World, bool) {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	entry, ok := m.worldCache[nodeID]
-	if !ok {
-		return nil, false
-	}
-
-	return entry.world, entry.gen == m.worldGen && m.now().Sub(entry.at) < m.worldTTL
-}
-
-func (m *mapper) cacheWorld(nodeID types.NodeID, world *registry.World) {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	m.worldCache[nodeID] = cachedWorld{world: world, at: m.now(), gen: m.worldGen}
-}
-
-// beginWorldRefresh opens a new refresh generation, which is the READY GATE
-// design §4 asks for: "on any (re)connect ... refreshes every cached node
-// before serving".
-//
-// # What the gate does, exactly
-//
-// Every entry cached before this call is now unrefreshed, so [mapper.cachedWorld]
-// will not report one as servable however young it is. A map build that names
-// such a node therefore READS IT AGAIN before answering, and no response can
-// be assembled out of a World cached over a connection that has since dropped.
-// That is the whole of the guarantee, and it is per node rather than global:
-// the head goes on serving throughout, and what it serves is current.
-//
-// # What the gate deliberately does not do
-//
-// It does not withhold. A node with NO cached World is fetched on demand
-// exactly as before — there is nothing stale to withhold — and a node whose
-// re-read fails is served from the cache, because fail-static is the stated
-// behaviour of a head cut off from Gentility (design §4) and a gate that
-// refused instead would contradict it.
-//
-// [mapper.refreshWorlds] is the sweep that follows: it warms every entry back
-// into the new generation so those re-reads have already happened by the time
-// a build needs them.
-func (m *mapper) beginWorldRefresh() {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	m.worldGen++
-}
-
-// refreshWorlds opens a generation and reads every cached World again. It is
-// what the change-stream runner calls on each (re)connect, before it serves a
-// single event.
-//
-// A node Gentility refuses — unknown, revoked, nothing rendered, a shape this
-// head cannot enforce — is FORGOTTEN rather than re-read: those are answers,
-// and the answer is that there is no document here. A node it merely could not
-// be reached about keeps its entry and is stamped into the new generation, so
-// an unreachable Gentility is asked once per TTL rather than once per build.
-// # The sweep is bounded, and what it does not reach it does not claim
-//
-// [worldRefreshWorkers] read at a time, under one deadline for the whole
-// sweep. Both bounds exist because this runs inside the stream's Connected
-// callback: nothing is served past it, so an unbounded sweep of a large
-// installation is a head that reconnects and then says nothing for hours.
-//
-// The deadline is a cap and not a budget: a node the sweep never reaches is
-// left UNREFRESHED, which is the pre-existing on-demand behaviour and is
-// already correct. Its next map build reads it before serving it, so the
-// gate's promise — nothing cached over a connection that has since dropped is
-// served as it stands — holds for every node whether the sweep got to it or
-// not. All the sweep buys is that those reads have already happened.
-func (m *mapper) refreshWorlds(ctx context.Context) {
-	if m.regClient == nil {
-		return
-	}
-
-	m.beginWorldRefresh()
-
-	nodes := m.cachedNodes()
-	if len(nodes) == 0 {
-		return
-	}
-
-	sweep, cancel := context.WithTimeout(ctx, m.refreshTimeout())
-	defer cancel()
-
-	ids := make(chan types.NodeID)
-
-	var workers sync.WaitGroup
-
-	for range min(worldRefreshWorkers, len(nodes)) {
-		workers.Add(1)
-
-		go func() {
-			defer workers.Done()
-
-			for nodeID := range ids {
-				m.refreshWorld(sweep, nodeID)
-			}
-		}()
-	}
-
-feed:
-	for _, nodeID := range nodes {
-		select {
-		case ids <- nodeID:
-		case <-sweep.Done():
-			break feed
-		}
-	}
-
-	close(ids)
-	workers.Wait()
-}
-
-// refreshTimeout is how long the whole sweep may take. Zero is a head built
-// without one — every Config literal in a test — and gets the default rather
-// than a sweep that is over before it starts.
-func (m *mapper) refreshTimeout() time.Duration {
-	if m.worldRefreshTimeout <= 0 {
-		return types.DefaultRegistryRefreshTimeout
-	}
-
-	return m.worldRefreshTimeout
-}
-
-// refreshWorld reads one node's World into the current generation. sweep is
-// the whole sweep's context, kept apart from the per-read one so the two
-// deadlines can be told apart: they mean opposite things about the entry.
-func (m *mapper) refreshWorld(sweep context.Context, nodeID types.NodeID) {
-	ctx, cancel := context.WithTimeout(sweep, registryPeerTimeout)
-	defer cancel()
-
-	world, err := m.regClient.World(ctx, registry.NodeID(nodeID.Uint64()))
-	if err == nil {
-		err = supportedWorld(world)
-	}
-
-	switch {
-	case err == nil:
-		m.cacheWorld(nodeID, world)
-	case answered(err):
-		log.Info().
-			Err(err).
-			Uint64("node.id", nodeID.Uint64()).
-			Msg("registry has no world for a cached node; forgetting it")
-
-		m.invalidateWorld(nodeID)
-	case sweep.Err() != nil:
-		// The SWEEP ran out, not this read: nothing was learned about
-		// this node, so nothing is claimed about it. Leaving the entry
-		// unstamped is what makes the deadline a cap rather than a
-		// silent promotion of every unswept document to current.
-		log.Debug().
-			Uint64("node.id", nodeID.Uint64()).
-			Msg("registry world refresh ran out of time; leaving the node to be read on demand")
-	default:
-		log.Warn().
-			Err(err).
-			Uint64("node.id", nodeID.Uint64()).
-			Msg("registry world refresh failed; keeping the world as last seen")
-
-		m.keepWorld(nodeID)
-	}
-}
-
-// answered says whether an error is Gentility's answer about a node rather
-// than a failure to hear one. The two call for opposite handling of every peer
-// and cached World, so the distinction is named once. A node's own World is
-// judged apart: see [mapper.fetchWorld].
-func answered(err error) bool {
-	return errors.Is(err, registry.ErrUnknownNode) ||
-		errors.Is(err, registry.ErrRemoved) ||
-		errors.Is(err, registry.ErrNotRendered) ||
-		errors.Is(err, errUnsupportedWorld)
-}
-
-// keepWorld stamps an existing entry into the current generation without
-// changing the document: the read was attempted and this is the best answer
-// there is. Without it, an outage would have every map build re-read every
-// peer, since nothing would ever become servable again.
-func (m *mapper) keepWorld(nodeID types.NodeID) {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	entry, ok := m.worldCache[nodeID]
-	if !ok {
-		return
-	}
-
-	entry.at = m.now()
-	entry.gen = m.worldGen
-	m.worldCache[nodeID] = entry
-}
-
-func (m *mapper) cachedNodes() []types.NodeID {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	ids := make([]types.NodeID, 0, len(m.worldCache))
-	for nodeID := range m.worldCache {
-		ids = append(ids, nodeID)
-	}
-
-	return ids
-}
-
-// snapshotWorlds is the cache as it stands, for the runner to persist.
-func (m *mapper) snapshotWorlds() map[types.NodeID]*registry.World {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	if m.worldCache == nil {
-		return nil
-	}
-
-	worlds := make(map[types.NodeID]*registry.World, len(m.worldCache))
-	for nodeID, entry := range m.worldCache {
-		worlds[nodeID] = entry.world
-	}
-
-	return worlds
-}
-
-// loadWorlds seeds the cache from disk at boot, as UNREFRESHED documents: the
-// head has not spoken to Gentility on this run, so every one of them is read
-// again before it is served, and stands as it is only if that read fails.
-func (m *mapper) loadWorlds(worlds map[types.NodeID]*registry.World) {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	if m.worldCache == nil {
-		return
-	}
-
-	for nodeID, world := range worlds {
-		if world == nil {
-			continue
-		}
-
-		m.worldCache[nodeID] = cachedWorld{world: world, at: m.now(), gen: m.worldGen - 1}
-	}
-}
-
-// invalidateWorld forgets one node's cached World. It is the seam the change
-// stream drives: an event names a node, and the next map build reads that
-// node's document afresh instead of waiting out [defaultWorldTTL].
-func (m *mapper) invalidateWorld(nodeID types.NodeID) {
-	m.worldCacheMu.Lock()
-	defer m.worldCacheMu.Unlock()
-
-	delete(m.worldCache, nodeID)
-}
 
 // visibleAddresses is the peer set, derived: every address a filter names as
 // a source or a destination, less the node's own. A filter is the only thing

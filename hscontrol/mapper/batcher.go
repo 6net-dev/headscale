@@ -51,41 +51,82 @@ func NewBatcher(batchTime time.Duration, workers int, mapper *mapper) *Batcher {
 	}
 }
 
-// InvalidateWorld forgets one node's cached World, so the next map response
-// built for it — or naming it as a peer — reads the document afresh.
-//
-// It is the seam the registry change stream drives: an event names a node, and
-// this is how that news reaches the rewrite without waiting out the cache's
-// TTL.
-func (b *Batcher) InvalidateWorld(nodeID types.NodeID) {
-	if b.mapper == nil || b.mapper.worldCache == nil {
+// WorldChanged is the registry's change stream naming a node: its World is at
+// this revision now. It is how the news reaches the head's copy, which reads
+// the node once and wakes it when the read lands. An event whose revision is
+// already held reads nothing and wakes nobody.
+func (b *Batcher) WorldChanged(nodeID types.NodeID, revision int64) {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return
 	}
 
-	b.mapper.invalidateWorld(nodeID)
+	b.mapper.worlds.changed(nodeID, revision)
 }
 
-// SeedWorld remembers a World the head was GIVEN rather than fetched: the
-// registration callback answers with one, and it is the document that node's
-// very first map build needs.
-//
-// It is cached as current, not as unrefreshed like [Batcher.LoadWorlds]: it
-// came off this connection to Gentility a moment ago, which is exactly what a
-// refresh generation asserts about an entry. Without it the head would go
-// straight back for a document it is already holding.
-func (b *Batcher) SeedWorld(nodeID types.NodeID, world *registry.World) {
-	if b.mapper == nil || b.mapper.worldCache == nil || world == nil {
+// ForgetWorld drops everything held about a node the head has deleted.
+func (b *Batcher) ForgetWorld(nodeID types.NodeID) {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return
 	}
 
-	b.mapper.cacheWorld(nodeID, world)
+	b.mapper.worlds.forget(nodeID)
+}
+
+// SeedWorld remembers a World the head was GIVEN rather than read: the
+// registration callback answers with one, and it is the document that node's
+// very first map build needs. It is believed as a read would be: it came from
+// the registry a moment ago, and without it the head would go straight back
+// for a document it is already holding.
+func (b *Batcher) SeedWorld(nodeID types.NodeID, world *registry.World) {
+	if b.mapper == nil || b.mapper.worlds == nil || world == nil {
+		return
+	}
+
+	b.mapper.worlds.seed(nodeID, world)
+}
+
+// FeedLine is told of every line the registry's change stream delivers,
+// keepalives included. It is what says the registry is there when a read is
+// answered by something that may not be the registry.
+func (b *Batcher) FeedLine() {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.streamLine()
+}
+
+// registryCallWait is how long a call to the registry that is not a read of a
+// World waits for the head's own budget before it is given up as the registry
+// being busy. It is the bound the calls themselves have, because the callers
+// hold a database transaction open across both.
+const registryCallWait = 5 * time.Second
+
+// AdmitRegistryCall is called before a registration, a key rotation or the
+// change stream's request is sent to the registry. It waits until the head's
+// budget of calls has room, ahead of the reads of Worlds, and answers
+// [registry.ErrBusy] if that takes longer than [registryCallWait].
+func (b *Batcher) AdmitRegistryCall(ctx context.Context) error {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, registryCallWait)
+	defer cancel()
+
+	err := b.mapper.worlds.admit(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", registry.ErrBusy, err)
+	}
+
+	return nil
 }
 
 // IsComputer says whether a node's World says it is a computer's own. It reads
-// the World as a peer's is read, cached first, and answers false when there is
-// none to read.
+// the World as a peer's is read, from what is held, and answers false when
+// there is none.
 func (b *Batcher) IsComputer(nodeID types.NodeID) bool {
-	if b.mapper == nil || b.mapper.regClient == nil {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return false
 	}
 
@@ -94,39 +135,94 @@ func (b *Batcher) IsComputer(nodeID types.NodeID) bool {
 	return world != nil && world.Computer
 }
 
-// RefreshWorlds opens a new refresh generation and reads every cached World
-// again. The change-stream runner calls it on each (re)connect, before it
-// serves an event: a reconnect is the window in which the head may have missed
-// a change, so nothing cached over the connection that dropped may be served
-// as it stands. [mapper.beginWorldRefresh] documents the gate exactly.
-func (b *Batcher) RefreshWorlds(ctx context.Context) {
-	if b.mapper == nil || b.mapper.worldCache == nil {
+// SweepWorlds marks every held World, and every node named here, as owing a
+// read. The change-stream runner calls it when the head has lost its place in
+// the stream — a cold start, a cursor behind the horizon, an event it could not
+// use — and cannot say which nodes moved. It returns at once: a map build
+// waits for the read of a node it needs, and the rest are read under the pace.
+func (b *Batcher) SweepWorlds(nodes []types.NodeID) {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return
 	}
 
-	b.mapper.refreshWorlds(ctx)
+	b.mapper.worlds.sweep(nodes)
 }
 
-// SnapshotWorlds is the cached World per node, for the runner to persist to
-// disk. Nil when this head has no registry.
-func (b *Batcher) SnapshotWorlds() map[types.NodeID]*registry.World {
-	if b.mapper == nil {
+// SweepSettled says whether the registry has answered about every node the
+// last sweep marked.
+func (b *Batcher) SweepSettled() bool {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return true
+	}
+
+	return b.mapper.worlds.sweepSettled()
+}
+
+// FeedConnected is told when the change stream connects and when it ends.
+// With the stream up nothing is read on a timer but the audit; with it down
+// every held World is read again once it is a minute old.
+func (b *Batcher) FeedConnected(connected bool) {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.feedConnected(connected)
+}
+
+// OnWorldRemoved names what deletes a node when a read of its World is
+// answered that the node is removed.
+func (b *Batcher) OnWorldRemoved(remove func(types.NodeID)) {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.mu.Lock()
+	defer b.mapper.worlds.mu.Unlock()
+
+	b.mapper.worlds.removed = remove
+}
+
+// SnapshotWorlds is the held World per node, and what the head knows about
+// the nodes whose Worlds are not current, for the runner to persist to disk.
+// Nil when this head has no registry.
+func (b *Batcher) SnapshotWorlds() (map[types.NodeID]*registry.World, WorldMarks) {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return nil, WorldMarks{}
+	}
+
+	return b.mapper.worlds.snapshot()
+}
+
+// WorldsUnsaved is signalled when what SnapshotWorlds answers has changed: a
+// read landed, a node was closed. Nil when this head has no registry.
+func (b *Batcher) WorldsUnsaved() <-chan struct{} {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return nil
 	}
 
-	return b.mapper.snapshotWorlds()
+	return b.mapper.worlds.unsaved
 }
 
-// LoadWorlds seeds the cache from disk at boot. What is loaded is UNREFRESHED:
-// it is read again on the first connection before it is served, and stands as
-// it is only if that read fails — which is the fail-static behaviour a head
-// that boots to an unreachable Gentility is meant to have.
-func (b *Batcher) LoadWorlds(worlds map[types.NodeID]*registry.World) {
-	if b.mapper == nil || b.mapper.worldCache == nil {
+// KeepWorlds drops what is held about every node that is not one of these and
+// that the head holds no World for.
+func (b *Batcher) KeepWorlds(nodes []types.NodeID) {
+	if b.mapper == nil || b.mapper.worlds == nil {
 		return
 	}
 
-	b.mapper.loadWorlds(worlds)
+	b.mapper.worlds.keep(nodes)
+}
+
+// LoadWorlds seeds the store from disk at boot. What is loaded is UNVERIFIED:
+// it is read again before it is served, and stands as it is only if that read
+// fails — which is the fail-static behaviour a head that boots to an
+// unreachable Gentility is meant to have.
+func (b *Batcher) LoadWorlds(worlds map[types.NodeID]*registry.World, marks WorldMarks) {
+	if b.mapper == nil || b.mapper.worlds == nil {
+		return
+	}
+
+	b.mapper.worlds.load(worlds, marks)
 }
 
 // NewBatcherAndMapper creates a new [Batcher] with its [mapper].
@@ -134,6 +230,17 @@ func NewBatcherAndMapper(cfg *types.Config, state *state.State) *Batcher {
 	m := newMapper(cfg, state)
 	b := NewBatcher(cfg.Tuning.BatchChangeDelay, cfg.Tuning.BatcherWorkers, m)
 	m.batcher = b
+
+	if m.worlds != nil {
+		// A World that landed is news for the node it belongs to, and
+		// sometimes for the nodes that can see it. It costs no read:
+		// the map is built from what the store now holds.
+		m.worlds.wake = func(nodes []types.NodeID) {
+			for _, nodeID := range nodes {
+				b.AddWork(change.FullSelf(nodeID))
+			}
+		}
+	}
 
 	return b
 }
@@ -498,6 +605,10 @@ func (b *Batcher) Start() {
 	b.wg.Add(1)
 
 	go b.doWork()
+
+	if b.mapper != nil && b.mapper.worlds != nil {
+		b.wg.Go(func() { b.mapper.worlds.run(b.done) })
+	}
 }
 
 func (b *Batcher) Close() {

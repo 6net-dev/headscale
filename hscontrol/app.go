@@ -33,7 +33,6 @@ import (
 	derpServer "github.com/juanfont/headscale/hscontrol/derp/server"
 	"github.com/juanfont/headscale/hscontrol/dns"
 	"github.com/juanfont/headscale/hscontrol/mapper"
-	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
@@ -709,6 +708,10 @@ func (h *Headscale) Serve() error {
 	scheduleCtx, scheduleCancel := context.WithCancel(context.Background())
 	defer scheduleCancel()
 
+	// registryStopped is closed when the registry runner has returned, and
+	// nil on a head with no registry.
+	var registryStopped chan struct{}
+
 	go h.scheduledTasks(scheduleCtx)
 
 	if zl.GlobalLevel() == zl.TraceLevel {
@@ -724,27 +727,7 @@ func (h *Headscale) Serve() error {
 	// to stay open. [registryRunner] carries the cursor, the persisted
 	// cache and the refresh-on-connect gate.
 	if h.cfg.RegistryURL != "" {
-		// The callbacks: a registration and a rotation are recorded
-		// before the head commits either (design §4 channels 3 and 4).
-		// A third client again, because these are short calls made from
-		// inside an open database transaction and the deadline that
-		// belongs on them is nothing like the stream's.
-		h.state.SetRegistryHook(state.NewRegistryHook(
-			registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer),
-			h.mapBatcher.SeedWorld,
-		))
-
-		runner := newRegistryRunner(
-			registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer),
-			h.mapBatcher,
-			h.Change,
-			h.cfg.RegistryCachePath,
-		)
-		runner.remove = h.deleteRegistryNode
-		refreshClient := registry.New(h.cfg.RegistryURL, h.cfg.RegistryBearer)
-		runner.refreshNodes = func(ctx context.Context) error {
-			return h.refreshRegistryNodes(ctx, refreshClient)
-		}
+		runner := h.followRegistry()
 
 		// Synchronously, before the goroutine and before the listeners
 		// below: the disk cache is what a head booting into an
@@ -752,7 +735,13 @@ func (h *Headscale) Serve() error {
 		// scheduler to it would be answered from an empty one.
 		runner.restore()
 
-		go runner.run(scheduleCtx)
+		registryStopped = make(chan struct{})
+
+		go func() {
+			defer close(registryStopped)
+
+			runner.run(scheduleCtx)
+		}()
 	}
 
 	// Prepare group for running listeners
@@ -999,6 +988,19 @@ func (h *Headscale) Serve() error {
 					Msg("Received signal to stop, shutting down gracefully")
 
 				scheduleCancel()
+
+				// The registry runner writes its cache as it stops:
+				// what the head knows of each node's World, and of
+				// the nodes it has closed, has to be on the disk for
+				// the head that starts next.
+				if registryStopped != nil {
+					select {
+					case <-registryStopped:
+					case <-time.After(registryStopWait):
+						log.Warn().Msg("the registry runner did not stop in time; its cache may be a second old")
+					}
+				}
+
 				h.ephemeralGC.Close()
 
 				// Gracefully shut down servers

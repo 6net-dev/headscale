@@ -6,19 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/mapper"
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
-	"github.com/juanfont/headscale/hscontrol/types/change"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
@@ -116,90 +119,154 @@ func registeredRemovalNode(t *testing.T, app *Headscale) types.NodeView {
 	return node
 }
 
-func TestRegistryRefreshRemovesOnlyExplicitlyRemovedNodes(t *testing.T) {
+// sweepApp is an app in registry mode whose registry answers every World read
+// with what the test says, wired as the head wires itself when it serves: a read
+// answered "removed" deletes the node.
+func sweepApp(t *testing.T, answer http.HandlerFunc) *Headscale {
+	t.Helper()
+
+	server := httptest.NewServer(answer)
+	t.Cleanup(server.Close)
+
+	dir := t.TempDir()
+	cfg := types.Config{
+		ServerURL:           "http://localhost:8080",
+		NoisePrivateKeyPath: dir + "/noise_private.key",
+		RegistryURL:         server.URL,
+		RegistryBearer:      "secret",
+		Database: types.DatabaseConfig{
+			Type:   "sqlite3",
+			Sqlite: types.SqliteConfig{Path: dir + "/headscale_test.db"},
+		},
+		Policy: types.PolicyConfig{Mode: types.PolicyModeDB},
+		Tuning: types.Tuning{BatchChangeDelay: 100 * time.Millisecond, BatcherWorkers: 1},
+	}
+
+	app, err := NewHeadscale(&cfg)
+	require.NoError(t, err)
+
+	app.mapBatcher = mapper.NewBatcherAndMapper(&cfg, app.state)
+	app.followRegistry()
+	// This registry answers reads of Worlds and nothing else, so the nodes
+	// of these tests register without being recorded with it.
+	app.state.SetRegistryHook(nil)
+	app.mapBatcher.Start()
+	t.Cleanup(app.mapBatcher.Close)
+
+	return app
+}
+
+// A sweep covers every node registered on the head, held World or none, and
+// only the registry saying "removed" in its own words deletes one.
+func TestRegistrySweepRemovesOnlyExplicitlyRemovedNodes(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		status  int
 		body    string
 		removed bool
+		settled bool
 	}{
-		{"removed", http.StatusNotFound, `{"error":"removed"}`, true},
-		{"unknown", http.StatusNotFound, `{"error":"unknown_node"}`, false},
-		{"html", http.StatusNotFound, `<html>Not found</html>`, false},
-		{"unavailable", http.StatusServiceUnavailable, `{"error":"unavailable"}`, false},
+		{"removed", http.StatusNotFound, `{"error":"removed"}`, true, true},
+		{"unknown", http.StatusNotFound, `{"error":"unknown_node"}`, false, true},
+		{"html", http.StatusNotFound, `<html>Not found</html>`, false, false},
+		{"unavailable", http.StatusServiceUnavailable, `{"error":"unavailable"}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			app := createTestApp(t)
-			node := registeredRemovalNode(t, app)
+			var asked atomic.Int32
 
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			app := sweepApp(t, func(w http.ResponseWriter, _ *http.Request) {
+				asked.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, tc.body)
-			}))
-			defer server.Close()
+			})
+			node := registeredRemovalNode(t, app)
 
-			err := app.refreshRegistryNodes(t.Context(), registry.New(server.URL, "secret"))
-			_, present := app.state.GetNodeByID(node.ID())
+			app.mapBatcher.SweepWorlds(app.registeredNodes())
 
 			if tc.removed {
-				require.NoError(t, err)
-				require.False(t, present)
+				waitFor(t, "the removed node to be deleted", func() bool {
+					_, present := app.state.GetNodeByID(node.ID())
+
+					return !present
+				})
 			} else {
-				require.Error(t, err)
-				require.True(t, present, "a temporary failure must not deregister a node")
+				waitFor(t, "the node to be asked about", func() bool { return asked.Load() > 0 })
+
+				// Long enough for a removal to have been acted on, had
+				// the answer been taken for one.
+				require.Never(t, func() bool {
+					_, present := app.state.GetNodeByID(node.ID())
+
+					return !present
+				}, 100*time.Millisecond, 10*time.Millisecond, "only an explicit removal deregisters a node")
+			}
+
+			if tc.settled {
+				waitFor(t, "the sweep to settle", app.mapBatcher.SweepSettled)
+			} else {
+				require.False(t, app.mapBatcher.SweepSettled(), "the incomplete sweep must remain owed")
 			}
 		})
 	}
 }
 
 func TestRegistrySweepContinuesPastFailedNode(t *testing.T) {
-	app := createTestApp(t)
-	first := registeredRemovalNode(t, app)
-	second := registeredRemovalNode(t, app)
+	var failing atomic.Pointer[string]
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/"+registry.NodeID(first.ID().Uint64())) {
+	app := sweepApp(t, func(w http.ResponseWriter, r *http.Request) {
+		if id := failing.Load(); id != nil && strings.HasSuffix(r.URL.Path, "/"+*id) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 
 		w.WriteHeader(http.StatusNotFound)
 		fmt.Fprint(w, `{"error":"removed"}`)
-	}))
-	defer server.Close()
+	})
+	first := registeredRemovalNode(t, app)
+	second := registeredRemovalNode(t, app)
 
-	err := app.refreshRegistryNodes(t.Context(), registry.New(server.URL, "secret"))
-	require.Error(t, err, "the incomplete sweep must remain owed")
+	failingID := registry.NodeID(first.ID().Uint64())
+	failing.Store(&failingID)
+
+	app.mapBatcher.SweepWorlds(app.registeredNodes())
+
+	waitFor(t, "the second node to be deleted", func() bool {
+		_, present := app.state.GetNodeByID(second.ID())
+
+		return !present
+	})
 
 	_, firstPresent := app.state.GetNodeByID(first.ID())
-	require.True(t, firstPresent)
-
-	_, secondPresent := app.state.GetNodeByID(second.ID())
-	require.False(t, secondPresent, "one failed lookup must not skip the next removal")
+	require.True(t, firstPresent, "one failed lookup must not remove the node it failed for")
+	require.False(t, app.mapBatcher.SweepSettled(), "the incomplete sweep must remain owed")
 }
 
 func TestRegistrySweepTimeoutRetainsNode(t *testing.T) {
-	app := createTestApp(t)
+	asked := make(chan struct{}, 8)
+
+	app := sweepApp(t, func(_ http.ResponseWriter, r *http.Request) {
+		asked <- struct{}{}
+
+		<-r.Context().Done()
+	})
 	node := registeredRemovalNode(t, app)
 
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		<-r.Context().Done()
-	}))
-	defer server.Close()
+	app.mapBatcher.SweepWorlds(app.registeredNodes())
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-
-	err := app.refreshRegistryNodes(ctx, registry.New(server.URL, "secret"))
-	require.Error(t, err)
+	select {
+	case <-asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the swept node was never asked about")
+	}
 
 	_, present := app.state.GetNodeByID(node.ID())
 	require.True(t, present, "timeout cannot authorize removal")
+	require.False(t, app.mapBatcher.SweepSettled())
 }
 
 func TestRunnerRemovalFailureKeepsCursor(t *testing.T) {
-	runner := newRegistryRunner(nil, newFakeWorldCache(), nil, filepath.Join(t.TempDir(), "cache.json"))
+	runner := newRegistryRunner(nil, newFakeWorldCache(), filepath.Join(t.TempDir(), "cache.json"))
 	cursor := int64(11)
 	runner.cursor = &cursor
 	failure := errTestRegistryDelete
@@ -208,16 +275,16 @@ func TestRunnerRemovalFailureKeepsCursor(t *testing.T) {
 	require.Equal(t, int64(11), *runner.cursor)
 }
 
-func TestRunnerUnusableEventPersistsSweepWithoutInlineRefresh(t *testing.T) {
+// An event the head cannot use records a sweep and starts none: a stream of
+// them would otherwise be a stream of sweeps. The sweep is handed over at the
+// next connect.
+func TestRunnerUnusableEventPersistsSweepWithoutSweepingInline(t *testing.T) {
 	for _, kind := range []string{"future-kind", "world", "removed"} {
 		t.Run(kind, func(t *testing.T) {
 			cache := newFakeWorldCache()
 			path := filepath.Join(t.TempDir(), "cache.json")
-			runner := newRegistryRunner(nil, cache, nil, path)
-			refreshed := false
-			runner.refreshNodes = func(context.Context) error { refreshed = true; return nil }
+			runner := newRegistryRunner(nil, cache, path)
 			require.NoError(t, runner.apply(registry.Change{Kind: kind, Seq: 12, HeadNodeID: "invalid", WorldRevision: 8}))
-			require.False(t, refreshed)
 			require.Empty(t, cache.taken())
 			require.Equal(t, int64(12), *runner.cursor)
 
@@ -231,46 +298,120 @@ func TestRunnerUnusableEventPersistsSweepWithoutInlineRefresh(t *testing.T) {
 	}
 }
 
+// worldChange is one event as the runner handed it to the cache.
+type worldChange struct {
+	node     types.NodeID
+	revision int64
+}
+
 // fakeWorldCache records what the runner did to the head's World cache and in
-// what order, since the order is the contract: every cached World is refreshed
-// before a single event is served.
+// what order, since the order is the contract: the disk cache is loaded before
+// the stream is followed, and a sweep that is owed is handed over before an
+// event is.
 type fakeWorldCache struct {
-	mu     sync.Mutex
-	steps  []string
-	loaded map[types.NodeID]*registry.World
-	worlds map[types.NodeID]*registry.World
+	mu      sync.Mutex
+	steps   []string
+	loaded  map[types.NodeID]*registry.World
+	named   map[types.NodeID]int64
+	worlds  map[types.NodeID]*registry.World
+	unread  map[types.NodeID]int64
+	settled bool
+
+	// shut and refused are what the cache says is closed and refused, and
+	// loadedMarks what it was handed at boot. unsaved is the signal that
+	// what it holds has changed; kept is what it was last told to keep.
+	shut        []types.NodeID
+	refused     map[types.NodeID]mapper.WorldRefusal
+	loadedMarks mapper.WorldMarks
+	unsaved     chan struct{}
+	kept        []types.NodeID
+
+	// lines is how many of the stream's lines it has been told of.
+	lines int
+
+	// changes is every event handed over, for a test to wait on.
+	changes chan worldChange
 }
 
 func newFakeWorldCache() *fakeWorldCache {
-	return &fakeWorldCache{worlds: map[types.NodeID]*registry.World{}}
+	return &fakeWorldCache{
+		worlds:  map[types.NodeID]*registry.World{},
+		changes: make(chan worldChange, 32),
+		unsaved: make(chan struct{}, 1),
+	}
 }
 
-func (f *fakeWorldCache) RefreshWorlds(context.Context) {
+func (f *fakeWorldCache) WorldChanged(nodeID types.NodeID, revision int64) {
+	f.mu.Lock()
+	f.steps = append(f.steps, fmt.Sprintf("changed %d@%d", nodeID, revision))
+	f.mu.Unlock()
+
+	f.changes <- worldChange{nodeID, revision}
+}
+
+func (f *fakeWorldCache) SweepWorlds(nodes []types.NodeID) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.steps = append(f.steps, "refresh")
+	f.steps = append(f.steps, fmt.Sprintf("sweep %v", nodes))
 }
 
-func (f *fakeWorldCache) InvalidateWorld(nodeID types.NodeID) {
+func (f *fakeWorldCache) SweepSettled() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.steps = append(f.steps, fmt.Sprintf("invalidate %d", nodeID))
+	return f.settled
 }
 
-func (f *fakeWorldCache) SnapshotWorlds() map[types.NodeID]*registry.World {
+func (f *fakeWorldCache) FeedLine() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.worlds
+	f.lines++
 }
 
-func (f *fakeWorldCache) LoadWorlds(worlds map[types.NodeID]*registry.World) {
+func (f *fakeWorldCache) FeedConnected(connected bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if connected {
+		f.steps = append(f.steps, "feed up")
+	} else {
+		f.steps = append(f.steps, "feed down")
+	}
+}
+
+func (f *fakeWorldCache) SnapshotWorlds() (map[types.NodeID]*registry.World, mapper.WorldMarks) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	// Copies, as the store's own are: the runner reads what it is handed
+	// after this returns, while a test goes on changing what the cache
+	// holds.
+	return maps.Clone(f.worlds), mapper.WorldMarks{
+		Changed: maps.Clone(f.unread),
+		Refused: maps.Clone(f.refused),
+		Closed:  slices.Clone(f.shut),
+	}
+}
+
+func (f *fakeWorldCache) WorldsUnsaved() <-chan struct{} { return f.unsaved }
+
+func (f *fakeWorldCache) KeepWorlds(nodes []types.NodeID) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.kept = nodes
+	f.steps = append(f.steps, "keep")
+}
+
+func (f *fakeWorldCache) LoadWorlds(worlds map[types.NodeID]*registry.World, marks mapper.WorldMarks) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.loaded = worlds
+	f.named = marks.Changed
+	f.loadedMarks = marks
 	f.steps = append(f.steps, "load")
 }
 
@@ -279,6 +420,19 @@ func (f *fakeWorldCache) taken() []string {
 	defer f.mu.Unlock()
 
 	return append([]string(nil), f.steps...)
+}
+
+// sweeps is how many sweeps the runner has handed over.
+func (f *fakeWorldCache) sweeps() int {
+	count := 0
+
+	for _, step := range f.taken() {
+		if strings.HasPrefix(step, "sweep ") {
+			count++
+		}
+	}
+
+	return count
 }
 
 // fakeGentility is the change stream as Gentility serves it: SSE frames in the
@@ -295,12 +449,10 @@ type fakeGentility struct {
 	// script answers connection n. A nil entry serves nothing and holds
 	// the connection open until the test's context ends.
 	script []func(w http.ResponseWriter, flush func())
-
-	connected chan struct{}
 }
 
 func newFakeGentility(script ...func(w http.ResponseWriter, flush func())) *fakeGentility {
-	return &fakeGentility{script: script, connected: make(chan struct{}, len(script)+8)}
+	return &fakeGentility{script: script}
 }
 
 func (f *fakeGentility) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -314,8 +466,9 @@ func (f *fakeGentility) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 
-	f.connected <- struct{}{}
-
+	// Nothing here waits on the test: a handler that did would hold the
+	// server's Close, and a test that had already failed would run out its
+	// timeout instead of ending.
 	flusher, _ := w.(http.Flusher)
 	flush := func() {
 		if flusher != nil {
@@ -389,26 +542,19 @@ func testRunner(
 	server *httptest.Server,
 	cache *fakeWorldCache,
 	path string,
-) (*registryRunner, chan change.Change) {
+) (*registryRunner, chan worldChange) {
 	t.Helper()
-
-	changes := make(chan change.Change, 32)
 
 	runner := newRegistryRunner(
 		registry.New(server.URL, "secret", registry.WithIdleTimeout(150*time.Millisecond)),
 		cache,
-		func(cs ...change.Change) {
-			for _, c := range cs {
-				changes <- c
-			}
-		},
 		path,
 	)
 	runner.backoff = 5 * time.Millisecond
 	runner.backoffMax = 20 * time.Millisecond
 	runner.saveEvery = 0
 
-	return runner, changes
+	return runner, cache.changes
 }
 
 // run restores and then starts the runner, in that order and on that
@@ -426,9 +572,17 @@ func run(t *testing.T, runner *registryRunner) {
 		runner.run(ctx)
 	}()
 
+	// With a deadline: a runner that does not stop is a failure of the
+	// test that started it, and not ten minutes of nothing followed by the
+	// whole package timing out.
 	t.Cleanup(func() {
 		cancel()
-		<-done
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the runner did not stop within ten seconds of being told to")
+		}
 	})
 }
 
@@ -447,9 +601,10 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// The ordinary life of the stream: connect, refresh, apply what arrives, and
-// reconnect from the cursor the last event set.
-func TestRunnerSweepFailureDoesNotBlockEventsAndResumeSkipsSweep(t *testing.T) {
+// A sweep that is owed is handed over and never waited for: the event behind
+// it is delivered at once, and the obligation stays on the disk for as long as
+// the cache has not settled it. A cursor with nothing owed sweeps nothing.
+func TestRunnerSweepDoesNotBlockEventsAndResumeSkipsSweep(t *testing.T) {
 	for _, owed := range []bool{false, true} {
 		t.Run(strconv.FormatBool(owed), func(t *testing.T) {
 			gentility := newFakeGentility(events(registry.Change{Seq: 12, HeadNodeID: "3", WorldRevision: 1}))
@@ -458,32 +613,101 @@ func TestRunnerSweepFailureDoesNotBlockEventsAndResumeSkipsSweep(t *testing.T) {
 			cursor := int64(11)
 			require.NoError(t, saveRegistryCache(path, registryCache{Cursor: &cursor, SweepOwed: owed}))
 
-			runner, changes := testRunner(t, server, newFakeWorldCache(), path)
-			attempted := make(chan struct{}, 10)
-			runner.refreshNodes = func(context.Context) error {
-				attempted <- struct{}{}
-				return errTestRegistryDelete
-			}
+			cache := newFakeWorldCache()
+			runner, changes := testRunner(t, server, cache, path)
+			runner.nodes = func() []types.NodeID { return []types.NodeID{3, 4} }
 			run(t, runner)
 
 			select {
 			case <-changes:
 			case <-time.After(3 * time.Second):
-				t.Fatal("sweep failure blocked event delivery")
-			}
-
-			if owed {
-				require.NotEmpty(t, attempted)
-			} else {
-				require.Empty(t, attempted)
+				t.Fatal("an unsettled sweep blocked event delivery")
 			}
 
 			waitFor(t, "persisted event cursor and sweep obligation", func() bool {
 				saved, err := loadRegistryCache(path)
 				return err == nil && saved.Cursor != nil && *saved.Cursor == 12 && saved.SweepOwed == owed
 			})
+
+			waitFor(t, "a reconnect", func() bool { return len(gentility.sinces()) > 2 })
+
+			if owed {
+				require.Equal(t, 1, cache.sweeps(), "an unsettled sweep is left to run, not started again")
+				require.Contains(t, cache.taken(), "sweep [3 4]", "and it covers the registered nodes")
+			} else {
+				require.Zero(t, cache.sweeps())
+			}
 		})
 	}
+}
+
+// The obligation comes off when the cache says the registry has answered
+// about every node, and not before.
+func TestRunnerTakesTheSweepOffOnceItSettles(t *testing.T) {
+	gentility := newFakeGentility()
+	server := serve(t, gentility)
+	path := filepath.Join(t.TempDir(), "cache.json")
+	cursor := int64(11)
+	require.NoError(t, saveRegistryCache(path, registryCache{Cursor: &cursor, SweepOwed: true}))
+
+	cache := newFakeWorldCache()
+	runner, _ := testRunner(t, server, cache, path)
+	run(t, runner)
+
+	waitFor(t, "the sweep to be handed over", func() bool { return cache.sweeps() == 1 })
+
+	saved, err := loadRegistryCache(path)
+	require.NoError(t, err)
+	require.True(t, saved.SweepOwed)
+
+	cache.mu.Lock()
+	cache.settled = true
+	cache.mu.Unlock()
+
+	waitFor(t, "the obligation to come off the disk", func() bool {
+		saved, err := loadRegistryCache(path)
+
+		return err == nil && !saved.SweepOwed
+	})
+
+	require.Equal(t, 1, cache.sweeps())
+}
+
+// A head with no cursor asked for the tail, so whatever happened between two
+// streams was never sent to it: it owes a sweep on every connect.
+func TestRunnerWithNoCursorSweepsOnEveryConnect(t *testing.T) {
+	gentility := newFakeGentility(events(), events(), events())
+	server := serve(t, gentility)
+
+	cache := newFakeWorldCache()
+	cache.settled = true
+
+	runner, _ := testRunner(t, server, cache, filepath.Join(t.TempDir(), "cache.json"))
+	run(t, runner)
+
+	waitFor(t, "three connects", func() bool { return len(gentility.sinces()) >= 3 })
+	waitFor(t, "a sweep for each", func() bool { return cache.sweeps() >= 3 })
+}
+
+// The cache is told when the stream is up and when it is not, which is what
+// decides whether it asks on a timer and whether a refusal counts.
+func TestRunnerTellsTheCacheWhenTheStreamIsUp(t *testing.T) {
+	gentility := newFakeGentility(events(registry.Change{Seq: 5, HeadNodeID: "3", WorldRevision: 1}))
+	server := serve(t, gentility)
+
+	cache := newFakeWorldCache()
+	runner, changes := testRunner(t, server, cache, filepath.Join(t.TempDir(), "cache.json"))
+	run(t, runner)
+
+	<-changes
+
+	waitFor(t, "the stream to end", func() bool {
+		taken := cache.taken()
+
+		return len(taken) >= 5
+	})
+
+	assert.Equal(t, []string{"load", "feed up", "sweep []", "changed 3@1", "feed down"}, cache.taken()[:5])
 }
 
 func TestRunnerFollowsTheStreamAndResumesFromItsCursor(t *testing.T) {
@@ -501,9 +725,10 @@ func TestRunnerFollowsTheStreamAndResumesFromItsCursor(t *testing.T) {
 
 	first := <-changes
 	second := <-changes
-	assert.Equal(t, types.NodeID(3), first.TargetNode)
-	assert.Equal(t, types.NodeID(4), second.TargetNode)
-	assert.True(t, first.IncludeSelf, "the node whose World moved gets a full self update")
+
+	assert.Equal(t, worldChange{node: 3, revision: 1}, first)
+	assert.Equal(t, worldChange{node: 4, revision: 2}, second,
+		"the cache is told which node and which revision; the read and the wake are its own")
 
 	waitFor(t, "a reconnect", func() bool { return len(gentility.sinces()) > 1 })
 
@@ -512,11 +737,11 @@ func TestRunnerFollowsTheStreamAndResumesFromItsCursor(t *testing.T) {
 	assert.Equal(t, "12", sinces[1], "the reconnect resumes from the last applied seq")
 }
 
-// The ready gate, from the runner's side: the refresh is not merely done, it
-// is done BEFORE the first event is applied. A head that served an event
-// against a cache it had not refreshed would be answering out of a connection
-// that had already dropped.
-func TestRunnerRefreshesEveryCachedWorldBeforeItServesAnEvent(t *testing.T) {
+// The ready gate, from the runner's side: an owed sweep is not merely handed
+// over, it is handed over BEFORE the first event is. A cache told of an event
+// first would read that node, be answered, and take the answer for one that
+// covers the gap.
+func TestRunnerSweepsBeforeItServesAnEvent(t *testing.T) {
 	gentility := newFakeGentility(
 		events(registry.Change{Seq: 5, HeadNodeID: "3", WorldRevision: 1}),
 	)
@@ -528,8 +753,8 @@ func TestRunnerRefreshesEveryCachedWorldBeforeItServesAnEvent(t *testing.T) {
 
 	<-changes
 
-	assert.Equal(t, []string{"load", "refresh", "invalidate 3"}, cache.taken()[:3],
-		"the disk cache is loaded, then refreshed, and only then is an event served")
+	assert.Equal(t, []string{"load", "feed up", "sweep []", "changed 3@1"}, cache.taken()[:4],
+		"the disk cache is loaded, then swept, and only then is an event served")
 }
 
 // A cursor below the compaction horizon is answered 410 before a single event
@@ -681,7 +906,7 @@ func TestRunnerReportsTheFirstCacheSaveFailureAtError(t *testing.T) {
 	logs := captureLogs(t)
 
 	cache := newFakeWorldCache()
-	runner := newRegistryRunner(nil, cache, nil, unwritablePath(t))
+	runner := newRegistryRunner(nil, cache, unwritablePath(t))
 	runner.saveEvery = 0
 	runner.reportEvery = 0
 
@@ -704,7 +929,7 @@ func TestRunnerThrottlesRepeatedCacheSaveFailures(t *testing.T) {
 	logs := captureLogs(t)
 
 	cache := newFakeWorldCache()
-	runner := newRegistryRunner(nil, cache, nil, unwritablePath(t))
+	runner := newRegistryRunner(nil, cache, unwritablePath(t))
 	runner.saveEvery = 0
 
 	for range 5 {
@@ -725,7 +950,7 @@ func TestRunnerReportsAFreshCacheFailureAgain(t *testing.T) {
 	dir := t.TempDir()
 
 	cache := newFakeWorldCache()
-	runner := newRegistryRunner(nil, cache, nil, filepath.Join(dir, "cache.json"))
+	runner := newRegistryRunner(nil, cache, filepath.Join(dir, "cache.json"))
 	runner.saveEvery = 0
 	runner.reportEvery = time.Hour
 
@@ -750,7 +975,7 @@ func TestRunnerIsSilentWhenTheCacheSaves(t *testing.T) {
 	logs := captureLogs(t)
 
 	cache := newFakeWorldCache()
-	runner := newRegistryRunner(nil, cache, nil, filepath.Join(t.TempDir(), "cache.json"))
+	runner := newRegistryRunner(nil, cache, filepath.Join(t.TempDir(), "cache.json"))
 	runner.saveEvery = 0
 
 	runner.dirty = true

@@ -17,15 +17,21 @@ import (
 
 const testBearer = "overlay-head-shared-secret-marker" //nolint:gosec // test marker, not a real credential
 
-func TestWorldDistinguishesExplicitRemoval(t *testing.T) {
+// A 404 on world is three different things, told apart by the body: the
+// registry saying the node is removed, the registry saying it does not know
+// the node, and something that is not the registry's answer about the node at
+// all. Only the first two are answers.
+func TestWorldTellsItsThreeNotFoundsApart(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		body    string
-		removed bool
+		name string
+		body string
+		want error
 	}{
-		{"removed", `{"error":"removed"}`, true},
-		{"unknown", `{"error":"unknown_node"}`, false},
-		{"html", `<html>Not found</html>`, false},
+		{"removed", `{"error":"removed"}`, ErrRemoved},
+		{"unknown", `{"error":"unknown_node"}`, ErrUnknownNode},
+		{"html", `<html>Not found</html>`, nil},
+		{"some other refusal", `{"error":"not_found"}`, nil},
+		{"empty", ``, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -36,14 +42,48 @@ func TestWorldDistinguishesExplicitRemoval(t *testing.T) {
 			_, err := client.World(t.Context(), "3")
 			require.Error(t, err)
 
-			if tc.removed {
-				require.NotErrorIs(t, err, ErrUnknownNode)
-				require.EqualError(t, err, "registry: removed node")
-			} else {
-				require.ErrorIs(t, err, ErrUnknownNode)
+			if tc.want != nil {
+				require.ErrorIs(t, err, tc.want)
+
+				return
 			}
+
+			require.NotErrorIs(t, err, ErrUnknownNode)
+			require.NotErrorIs(t, err, ErrRemoved)
+
+			var status *StatusError
+			require.ErrorAs(t, err, &status)
+			assert.Equal(t, http.StatusNotFound, status.Status)
 		})
 	}
+}
+
+// Every status this channel has no meaning for is a [StatusError] carrying it:
+// something answered, and not about the node. A request nothing answered is
+// not one.
+func TestWorldReportsAnUnexpectedStatusAsOne(t *testing.T) {
+	for _, code := range []int{http.StatusGone, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(code)
+			})
+
+			_, err := client.World(t.Context(), "3")
+
+			var status *StatusError
+			require.ErrorAs(t, err, &status)
+			assert.Equal(t, code, status.Status)
+			assert.Equal(t, fmt.Sprintf("registry: world returned %d", code), err.Error())
+		})
+	}
+
+	unanswered := New("http://127.0.0.1:1", "secret")
+
+	_, err := unanswered.World(t.Context(), "3")
+	require.Error(t, err)
+
+	var status *StatusError
+	assert.NotErrorAs(t, err, &status)
 }
 
 func TestChangePreservesRemovalAndUnknownKinds(t *testing.T) {
@@ -142,7 +182,7 @@ func TestWorldEscapesTheHeadNodeIDInThePath(t *testing.T) {
 	})
 
 	_, err := client.World(t.Context(), "3/../7")
-	require.ErrorIs(t, err, ErrUnknownNode)
+	require.Error(t, err)
 	assert.Equal(t, "/overlay/head/world/3%2F..%2F7", gotPath)
 }
 
@@ -152,7 +192,6 @@ func TestWorldStatuses(t *testing.T) {
 		status int
 		want   error
 	}{
-		{"unknown or revoked node", http.StatusNotFound, ErrUnknownNode},
 		{"nothing rendered yet", http.StatusConflict, ErrNotRendered},
 		{"not the head", http.StatusUnauthorized, ErrUnauthorized},
 		{"too many calls", http.StatusTooManyRequests, ErrRateLimited},
@@ -654,9 +693,8 @@ func TestNewDefaultsTheIdleTimeout(t *testing.T) {
 // able to spend this head's whole address space by answering one World call.
 
 // TestWorldRefusesAnOversizedDocument: an otherwise valid World past the cap
-// is refused rather than read. It is not [ErrUnknownNode] or [ErrNotRendered],
-// so the caller treats it as an outage: the head serves what it has cached and
-// withholds the response if it has none.
+// is refused rather than read. It is not [ErrUnknownNode] or [ErrNotRendered];
+// it is a [BodyError], which says that something answered and how much.
 func TestWorldRefusesAnOversizedDocument(t *testing.T) {
 	client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -682,6 +720,75 @@ func TestWorldRefusesAnOversizedDocument(t *testing.T) {
 
 	assert.NotErrorIs(t, err, ErrUnknownNode)
 	assert.NotErrorIs(t, err, ErrNotRendered)
+
+	var unreadable *BodyError
+
+	require.ErrorAs(t, err, &unreadable)
+	assert.Equal(t, maxDocumentBytes+1, unreadable.Size, "the cap and one byte more")
+}
+
+// An answer that arrived whole and is not the document is a [BodyError] with
+// the size of what arrived. The caller tells it from a registry that could not
+// be reached: one that answers this is there.
+func TestWorldSaysWhenTheAnswerIsNotADocument(t *testing.T) {
+	for name, body := range map[string]string{
+		"not JSON":           "<html>bad gateway</html>",
+		"nothing":            "",
+		"a document cut off": `{"renderer_version":1,"head_node_id":"3"`,
+		"two documents":      `{"renderer_version":1}{"renderer_version":1}`,
+		"another shape":      `{"renderer_version":"one"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, body)
+			})
+
+			world, err := client.World(t.Context(), "3")
+			assert.Nil(t, world)
+
+			var unreadable *BodyError
+
+			require.ErrorAs(t, err, &unreadable)
+			assert.Equal(t, len(body), unreadable.Size)
+
+			var status *StatusError
+
+			assert.NotErrorAs(t, err, &status)
+		})
+	}
+}
+
+// A body that stops before the length the registry declared never arrived
+// whole. That is the path's failure, as a refused connection is, and it is not
+// a [BodyError]: nothing shows the registry meant to send what was read.
+func TestWorldDoesNotCallABodyCutOffOnTheWayAnAnswer(t *testing.T) {
+	client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"renderer_version":1,"head_node_id":"3"`)
+
+		// Closing the connection under the declared length is what a path
+		// that fails part-way looks like to the reader.
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+
+		conn, _, err := hijacker.Hijack()
+		if err == nil {
+			conn.Close()
+		}
+	})
+
+	world, err := client.World(t.Context(), "3")
+	require.Error(t, err)
+	assert.Nil(t, world)
+
+	var unreadable *BodyError
+
+	assert.NotErrorAs(t, err, &unreadable)
 }
 
 // The same cap on the registration's answer, which carries a World of its own.
@@ -720,4 +827,94 @@ func TestWorldDecodesADocumentUnderTheCap(t *testing.T) {
 	world, err := client.World(t.Context(), "3")
 	require.NoError(t, err)
 	assert.Equal(t, "3", world.HeadNodeID)
+}
+
+// # Calls that are counted
+//
+// A client told to ask first asks before a registration, a key rotation and
+// the change stream's request, once each, and sends none of them when the
+// answer is no. A read of a World is not asked about here: it is counted by
+// whoever asks for it.
+func TestTheClientAsksBeforeEveryCallThatIsNotARead(t *testing.T) {
+	var (
+		asked int
+		sent  []string
+		no    error
+	)
+
+	client := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		sent = append(sent, r.URL.Path)
+
+		switch r.URL.Path {
+		case "/overlay/head/register":
+			fmt.Fprint(w, `{"node_id":"n","world":null}`)
+		case "/overlay/head/rotate":
+			w.WriteHeader(http.StatusNoContent)
+		case "/overlay/head/changes":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":"unknown_node"}`)
+		}
+	}, WithAdmission(func(context.Context) error {
+		asked++
+
+		return no
+	}))
+
+	_, err := client.Register(t.Context(), Registration{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, asked)
+
+	require.NoError(t, client.Rotate(t.Context(), Rotation{}))
+	assert.Equal(t, 2, asked)
+
+	require.NoError(t, client.Changes(t.Context(), cursor(1), ChangeHandler{}))
+	assert.Equal(t, 3, asked)
+
+	_, err = client.World(t.Context(), "3")
+	require.ErrorIs(t, err, ErrUnknownNode)
+	assert.Equal(t, 3, asked, "a read of a World is counted elsewhere")
+
+	assert.Equal(t, []string{
+		"/overlay/head/register", "/overlay/head/rotate", "/overlay/head/changes", "/overlay/head/world/3",
+	}, sent)
+
+	// Told no, nothing is sent, and the caller hears why.
+	no, sent = ErrBusy, nil
+
+	_, err = client.Register(t.Context(), Registration{})
+	require.ErrorIs(t, err, ErrBusy)
+	require.ErrorIs(t, client.Rotate(t.Context(), Rotation{}), ErrBusy)
+	require.ErrorIs(t, client.Changes(t.Context(), cursor(1), ChangeHandler{}), ErrBusy)
+
+	assert.Equal(t, 6, asked)
+	assert.Empty(t, sent)
+}
+
+// Every line of an open stream is said to whoever follows it, a heartbeat and
+// a field the client does not know included: a line is the registry being
+// there, whatever it says.
+func TestChangesSaysEveryLineItReads(t *testing.T) {
+	client := serve(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, ": keepalive\n\n")
+		fmt.Fprint(w, "id: 9\ndata: {\"seq\":9,\"head_node_id\":\"3\",\"world_revision\":4}\n\n")
+	})
+
+	var lines, events int
+
+	require.NoError(t, client.Changes(t.Context(), cursor(0), ChangeHandler{
+		Changed: func(Change) error { events++; return nil },
+		Line:    func() { lines++ },
+	}))
+
+	assert.Equal(t, 1, events)
+	assert.GreaterOrEqual(t, lines, 3, "the heartbeat, and the two lines of the event")
+}
+
+// The watchdog is two heartbeats and most of a third. The registry's stream
+// says something every fifteen seconds.
+func TestTheIdleTimeoutIsUnderThreeHeartbeats(t *testing.T) {
+	assert.Equal(t, 40*time.Second, defaultIdleTimeout)
 }

@@ -912,9 +912,14 @@ func TestRunnerCutsOneDelayInEachBackoffMax(t *testing.T) {
 				run(t, scriptedRunner(t, stream, cache, delay, most))
 
 				for end := time.Now().Add(window); time.Now().Before(end); time.Sleep(125 * time.Millisecond) {
-					time.AfterFunc(tt.inFlight, cache.answer)
+					go func() {
+						time.Sleep(tt.inFlight)
+						cache.answer()
+					}()
 				}
 
+				// The last reads are answered.
+				time.Sleep(tt.inFlight)
 				synctest.Wait()
 
 				var (

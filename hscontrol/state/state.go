@@ -201,6 +201,10 @@ type State struct {
 	// then both call sites are upstream headscale unchanged. Installed once
 	// at boot by [State.SetRegistryHook].
 	registry RegistryHook
+
+	// unanswered counts the re-registrations let through for a node that
+	// was never heard from. See [pakReregisterUnanswered].
+	unanswered unansweredReregistrations
 }
 
 // lockRegistration serialises registration for a single machine key and
@@ -1982,7 +1986,11 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		// A retry after a registration the head KEPT costs no id: the
 		// client's next attempt takes the re-registration branch in
 		// [State.HandleNodeFromPreAuthKey], finds the node by machine
-		// key, allocates nothing and reports nothing.
+		// key, allocates nothing and reports nothing. That is a retry
+		// under the same node key. The client makes a new one for
+		// every login it tries, so a retry after an answer that was
+		// lost is a rotation, reported as one: see
+		// [pakReregisterUnanswered].
 		//
 		// A retry after one it did NOT keep — a 200 whose response was
 		// lost, or a commit that failed after this returned — is a
@@ -1993,11 +2001,16 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		// database's business, since a rolled-back insert may or may
 		// not return its id to the pool and another machine may take
 		// it in between. Either way the head reports the id it ends up
-		// holding, and Gentility rebinds: the enrollment is registered
-		// and not yet exchanged, and the record it held names an id
-		// nothing will ever poll. Its stale record for an id the head
-		// abandoned is corrected by the registration of whoever ends
-		// up holding it.
+		// holding. If the retry is under the same node key Gentility
+		// rebinds: the enrollment is registered and not yet exchanged,
+		// and the record it held names an id nothing will ever poll.
+		// Its stale record for an id the head abandoned is corrected
+		// by the registration of whoever ends up holding it.
+		//
+		// A client that made a new node key for the retry is not
+		// rebound. Gentility holds an enrollment to the node key it
+		// was registered under, and refuses another
+		// ([registry.ErrCompromised]).
 		world, err := s.recordRegistration(params, nodeToRegister.ID)
 		if err != nil {
 			return nil, err
@@ -2513,6 +2526,10 @@ func (s *State) HandleNodeFromPreAuthKey(
 		pak.IsTagged() && existingNodeSameUser.IsTagged() &&
 		(!existingNodeSameUser.AuthKeyID().Valid() || existingNodeSameUser.AuthKeyID().Get() != pak.ID)
 
+	// Why the key is not valid, where the node is let through all the same by
+	// [pakReregisterUnanswered]. Nil for every other registration.
+	var letThrough error
+
 	if isExistingNodeReregistering && !isNodeKeyRotation && !isExpired && !isOwnershipConversion && !isRetag {
 		// Existing, still-valid node re-registering with same NodeKey: skip
 		// validation. Pre-auth keys are only needed for initial authentication.
@@ -2535,7 +2552,31 @@ func (s *State) HandleNodeFromPreAuthKey(
 		// New node or NodeKey rotation: require valid auth key.
 		err = pak.Validate()
 		if err != nil {
-			return types.NodeView{}, change.Change{}, err
+			// But for the machine whose registration the head kept
+			// and never heard from again: it may take a new node key
+			// with the key that made its node, a few times. Not for a
+			// request whose sender has gone: the device has moved on
+			// to another node key, and nobody would hear that its node
+			// is under this one. It may have waited for this machine's
+			// lock, so that is asked here and not before.
+			unanswered := existsSameUser && pakReregisterUnanswered(
+				existingNodeSameUser, pak, regReq.NodeKey, time.Now(),
+			)
+			if !unanswered || options.senderGone() ||
+				!s.unanswered.take(existingNodeSameUser.ID()) {
+				return types.NodeView{}, change.Change{}, err
+			}
+
+			letThrough = err
+
+			log.Info().
+				Caller().
+				Uint64(zf.NodeID, existingNodeSameUser.ID().Uint64()).
+				Str(zf.MachineKey, machineKey.ShortString()).
+				Str(zf.NodeKeyExisting, existingNodeSameUser.NodeKey().ShortString()).
+				Str(zf.NodeKeyRequest, regReq.NodeKey.ShortString()).
+				Uint64(zf.AuthKeyID, pak.ID).
+				Msg("Node not heard from since it registered takes a new NodeKey with the key that made it")
 		}
 	}
 
@@ -2730,6 +2771,22 @@ func (s *State) HandleNodeFromPreAuthKey(
 			// Returning an error here rolls the row back — and the
 			// NodeStore has not been told anything yet, so there is
 			// nothing to unwind.
+			//
+			// A node let through because nothing had been heard from
+			// it is looked at again first. A map request does not wait
+			// for this machine's lock, and this write may have waited
+			// for the database. Not after the call: the registry would
+			// then hold the new key. What is left is a device first
+			// heard from during the call, which is ten seconds at the
+			// most: its node is moved to the new node key, and the row
+			// may hold the old one until it is next written.
+			if letThrough != nil {
+				fresh, ok := s.nodeStore.GetNode(existingNodeSameUser.ID())
+				if !ok || !pakReregisterUnanswered(fresh, pak, regReq.NodeKey, time.Now()) {
+					return nil, letThrough
+				}
+			}
+
 			if isNodeKeyRotation {
 				if err := s.recordRotation(existingNodeSameUser.ID(), priorNodeKey, regReq.NodeKey); err != nil { //nolint:noinlineerr
 					return nil, err
@@ -2739,6 +2796,10 @@ func (s *State) HandleNodeFromPreAuthKey(
 			return nil, nil //nolint:nilnil // intentional: transaction success
 		})
 		if err != nil {
+			if letThrough != nil && registryDidNotJudge(err) {
+				s.unanswered.giveBack(existingNodeSameUser.ID())
+			}
+
 			return types.NodeView{}, change.Change{}, fmt.Errorf("writing node to database: %w", err)
 		}
 

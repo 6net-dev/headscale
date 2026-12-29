@@ -408,8 +408,8 @@ the node key it has. All of these must hold:
 Anything else is refused as it is on upstream, and a node that has connected
 rotates its node key with a valid key. A rotation the registry does not record
 leaves the node under the node key it had. One the registry refused is one of
-the three. One it gave no answer to is not: it could not be reached, or answered
-5xx, or the head had no call left to make.
+the three. One it did not judge is not: it could not be reached, or answered 5xx
+or 429, or the head had no call left to make.
 
 Two gaps remain:
 

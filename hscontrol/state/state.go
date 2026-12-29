@@ -2796,7 +2796,7 @@ func (s *State) HandleNodeFromPreAuthKey(
 			return nil, nil //nolint:nilnil // intentional: transaction success
 		})
 		if err != nil {
-			if letThrough != nil && registryGaveNoAnswer(err) {
+			if letThrough != nil && registryDidNotJudge(err) {
 				s.unanswered.giveBack(existingNodeSameUser.ID())
 			}
 

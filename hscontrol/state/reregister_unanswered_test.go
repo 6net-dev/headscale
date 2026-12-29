@@ -678,7 +678,7 @@ func TestReregisterUnansweredCountIsEmptyWhenTheHeadStarts(t *testing.T) {
 // TestReregisterUnansweredTheRegistryDoesNotRecord: a rotation the registry
 // refuses, or is not there to record, leaves the node as it was under the node
 // key it had. A refusal is answered as one, as for any rotation, and has used
-// one of the three. Where the registry gave no answer the error is the head's
+// one of the three. Where the registry did not judge it the error is the head's
 // own, and nothing has been used: however many times that happens, the device
 // is let through when the registry is back.
 func TestReregisterUnansweredTheRegistryDoesNotRecord(t *testing.T) {
@@ -703,9 +703,9 @@ func TestReregisterUnansweredTheRegistryDoesNotRecord(t *testing.T) {
 			"the registry does not know this node", true,
 		},
 		{
-			"it refuses the head for asking too often",
+			"it answers 429",
 			func(u *unanswered) { u.fake.refusesRotation(http.StatusTooManyRequests) },
-			"", true,
+			"", false,
 		},
 		{
 			"it answers what the head has no meaning for",

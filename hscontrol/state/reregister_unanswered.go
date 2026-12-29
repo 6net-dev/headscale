@@ -104,9 +104,9 @@ func pakOwnsAsItDid(n types.NodeView, pak *types.PreAuthKey) bool {
 // [pakReregisterUnanswered] has let through in this run of the head. It is by
 // node id and beside the nodes rather than a field of one, so that an attempt
 // is counted whether or not it goes on to change the node: one the registry
-// refuses has cost what the count is there to bound. One the registry gave no
-// answer to is given back ([registryGaveNoAnswer]), so that a registry that is
-// away for a moment does not use up what the device needs when it returns.
+// refuses has cost what the count is there to bound. One the registry did not
+// judge is given back ([registryDidNotJudge]), so that a registry that is away
+// for a moment does not use up what the device needs when it returns.
 // Node ids are not given out twice, so a count is one node's.
 //
 // It is never pruned. It holds one small entry for each node that was ever
@@ -145,12 +145,12 @@ func (u *unansweredReregistrations) giveBack(id types.NodeID) {
 	}
 }
 
-// registryGaveNoAnswer reports whether err is the registry not being there to
-// record a rotation: it could not be reached, or answered 5xx, or was not
-// asked because the head had no call left to make. Any other answer of the
+// registryDidNotJudge reports whether err says nothing of the rotation itself:
+// the registry could not be reached, or answered 5xx, or answered 429, or was
+// not asked because the head had no call left to make. Any other answer of the
 // registry's is a refusal.
-func registryGaveNoAnswer(err error) bool {
-	if errors.Is(err, registry.ErrBusy) {
+func registryDidNotJudge(err error) bool {
+	if errors.Is(err, registry.ErrBusy) || errors.Is(err, registry.ErrRateLimited) {
 		return true
 	}
 

@@ -2158,7 +2158,7 @@ func TestARestartCarriesWhatWasCountedAndOneGapAtMost(t *testing.T) {
 			next.s.load(worlds, marks)
 			next.s.feedConnected(true)
 
-			require.False(t, next.closed(2), "as the head starts")
+			require.False(t, next.marked(2), "as the head starts")
 			assert.Equal(t, counted, refusedFor(next, 2), "what was counted is carried, and no more")
 
 			// The first read of the node after the restart is refused.
@@ -3161,13 +3161,7 @@ func TestANodeLoadedClosedIsAskedAboutAsTheHeadStarts(t *testing.T) {
 	next.tick.advance(b.tick.now().Add(time.Minute).Sub(next.tick.now()))
 	next.s.load(worlds, marks)
 
-	// Looked at in the store, not through a map built for the node: a
-	// map being built is itself a reason to ask about it.
-	next.s.mu.Lock()
-	closed := next.s.entries[2].closed
-	next.s.mu.Unlock()
-
-	require.True(t, closed, "as the head starts")
+	require.True(t, next.marked(2), "as the head starts")
 
 	calls := next.store.callsFor("2")
 

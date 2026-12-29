@@ -136,6 +136,8 @@ func (h *Headscale) handleRegister(
 	// logins as they can be done fully sync and we can respond to the node with
 	// the result as it is waiting.
 	if isAuthKey(req) {
+		opts = append(opts, state.FromRequest(ctx))
+
 		resp, err := h.handleRegisterWithAuthKey(req, machineKey, opts...) //nolint:contextcheck // the registry callbacks run in the node write's transaction, on their own deadline
 		if err != nil {
 			// Preserve HTTPError types so they can be handled properly by the HTTP layer

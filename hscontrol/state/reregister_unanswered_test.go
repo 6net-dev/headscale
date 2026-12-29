@@ -1,9 +1,11 @@
 package state
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -224,11 +226,14 @@ func (u *unanswered) registerWith(t *testing.T, user *types.User) {
 
 // again is the device asking again under nodeKey: the same machine, the same
 // key, and everything else it sent the first time.
-func (u *unanswered) again(nodeKey key.NodePublic) (types.NodeView, error) {
+func (u *unanswered) again(
+	nodeKey key.NodePublic,
+	opts ...RegisterOption,
+) (types.NodeView, error) {
 	req := u.req
 	req.NodeKey = nodeKey
 
-	node, _, err := u.s.HandleNodeFromPreAuthKey(req, u.machine)
+	node, _, err := u.s.HandleNodeFromPreAuthKey(req, u.machine, opts...)
 
 	return node, err
 }
@@ -273,10 +278,12 @@ func TestReregisterUnansweredTakesTheNewNodeKey(t *testing.T) {
 	}, rotations[0])
 }
 
-// TestReregisterUnansweredChangesTheNodeKeyAndNothingElse: the node keeps its
+// TestReregisterUnansweredKeepsTheIDAddressesOwnerAndTags: the node keeps its
 // id, its addresses, its owner, its tags and its name, in the row and in the
-// NodeStore, and the key stays spent.
-func TestReregisterUnansweredChangesTheNodeKeyAndNothingElse(t *testing.T) {
+// NodeStore, and the key stays spent. Its expiry is the request's, as it is
+// when a node registers again under the node key it has: a tagged node has
+// none.
+func TestReregisterUnansweredKeepsTheIDAddressesOwnerAndTags(t *testing.T) {
 	tests := []struct {
 		name string
 		tags []string
@@ -307,6 +314,7 @@ func TestReregisterUnansweredChangesTheNodeKeyAndNothingElse(t *testing.T) {
 			require.NoError(t, err)
 
 			req.NodeKey = key.NewNode().Public()
+			req.Expiry = req.Expiry.Add(time.Hour)
 
 			second, _, err := s.HandleNodeFromPreAuthKey(req, machine)
 			require.NoError(t, err)
@@ -334,6 +342,15 @@ func TestReregisterUnansweredChangesTheNodeKeyAndNothingElse(t *testing.T) {
 			assert.Equal(t, firstRow.Tags, secondRow.Tags)
 			assert.Equal(t, firstRow.GivenName, secondRow.GivenName)
 			assert.Equal(t, firstRow.AuthKeyID, secondRow.AuthKeyID)
+
+			if second.IsTagged() {
+				assert.False(t, second.Expiry().Valid())
+				assert.Nil(t, secondRow.Expiry)
+			} else {
+				require.NotNil(t, secondRow.Expiry)
+				assert.WithinDuration(t, req.Expiry, second.Expiry().Get(), 0)
+				assert.WithinDuration(t, req.Expiry, *secondRow.Expiry, 0)
+			}
 
 			assert.Equal(t, 1, s.ListNodes().Len(), "one machine, one node")
 
@@ -570,6 +587,9 @@ func TestReregisterUnansweredRefusesAnotherMachine(t *testing.T) {
 // TestReregisterUnansweredIsCounted: a node is let through
 // [maxUnansweredReregistrations] times, and then refused as it was before.
 func TestReregisterUnansweredIsCounted(t *testing.T) {
+	require.Equal(t, 3, maxUnansweredReregistrations,
+		"docs/registry-mode.md says how many")
+
 	u := registerUnanswered(t)
 
 	var last key.NodePublic
@@ -657,23 +677,66 @@ func TestReregisterUnansweredCountIsEmptyWhenTheHeadStarts(t *testing.T) {
 
 // TestReregisterUnansweredTheRegistryDoesNotRecord: a rotation the registry
 // refuses, or is not there to record, leaves the node as it was under the node
-// key it had. A registry that is away is an error of the head's, which is not
-// a refusal of the key; one that refuses is answered as its refusal, as for
-// any rotation. The attempt is counted all the same: it has cost a call.
+// key it had. A refusal is answered as one, as for any rotation, and has used
+// one of the three. Where the registry gave no answer the error is the head's
+// own, and nothing has been used: however many times that happens, the device
+// is let through when the registry is back.
 func TestReregisterUnansweredTheRegistryDoesNotRecord(t *testing.T) {
+	away := registry.New("http://127.0.0.1:1", "test-bearer")
+
 	tests := []struct {
 		name string
 		fail func(u *unanswered)
 		// refusal is what the device is told where the registry
 		// refused. Empty where the error is the head's own.
 		refusal string
+		counted bool
 	}{
 		{
-			"the registry refuses",
+			"it refuses",
 			func(u *unanswered) { u.fake.refusesRotation(http.StatusConflict) },
-			"node key rotation refused by the registry",
+			"node key rotation refused by the registry", true,
 		},
-		{"the registry is away", func(u *unanswered) { u.fake.server.Close() }, ""},
+		{
+			"it does not know the node",
+			func(u *unanswered) { u.fake.refusesRotation(http.StatusNotFound) },
+			"the registry does not know this node", true,
+		},
+		{
+			"it refuses the head for asking too often",
+			func(u *unanswered) { u.fake.refusesRotation(http.StatusTooManyRequests) },
+			"", true,
+		},
+		{
+			"it answers what the head has no meaning for",
+			func(u *unanswered) { u.fake.refusesRotation(http.StatusBadRequest) },
+			"", true,
+		},
+		{
+			"it answers 500",
+			func(u *unanswered) { u.fake.refusesRotation(http.StatusInternalServerError) },
+			"", false,
+		},
+		{
+			"it answers 503",
+			func(u *unanswered) { u.fake.refusesRotation(http.StatusServiceUnavailable) },
+			"", false,
+		},
+		{
+			"it cannot be reached",
+			func(u *unanswered) { u.s.SetRegistryHook(NewRegistryHook(away, nil)) },
+			"", false,
+		},
+		{
+			"the head has no call left to make",
+			func(u *unanswered) {
+				spent := func(context.Context) error { return registry.ErrBusy }
+				u.s.SetRegistryHook(NewRegistryHook(registry.New(
+					u.fake.server.URL, "test-bearer", registry.WithAdmission(spent),
+				), nil))
+			},
+			"", false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -688,19 +751,26 @@ func TestReregisterUnansweredTheRegistryDoesNotRecord(t *testing.T) {
 
 			tt.fail(u)
 
-			for range maxUnansweredReregistrations {
+			// More than would be let through if they were counted,
+			// where they are not.
+			attempts := maxUnansweredReregistrations
+			if !tt.counted {
+				attempts += 2
+			}
+
+			for range attempts {
 				node, err := u.again(key.NewNode().Public())
 				require.Error(t, err)
 				assert.False(t, node.Valid(), "no node is answered")
 
 				pakErr, isPAK := errors.AsType[types.PAKError](err)
-				assert.Equal(t, tt.refusal != "", isPAK, "got %v", err)
+				require.Equal(t, tt.refusal != "", isPAK, "got %v", err)
 
 				if isPAK {
 					assert.Equal(t, tt.refusal, pakErr.Error())
 				}
 
-				assert.NotErrorIs(t, err, gorm.ErrRecordNotFound)
+				require.NotErrorIs(t, err, gorm.ErrRecordNotFound)
 			}
 
 			after, ok := u.s.GetNodeByID(u.node.ID())
@@ -709,15 +779,241 @@ func TestReregisterUnansweredTheRegistryDoesNotRecord(t *testing.T) {
 
 			afterRow, err := u.s.DB().GetNodeByID(u.node.ID())
 			require.NoError(t, err)
-			assert.Equal(t, beforeRow.NodeKey, afterRow.NodeKey)
 			assert.Equal(t, beforeRow.UpdatedAt, afterRow.UpdatedAt, "the row was not written")
 
 			assertNodeKey(t, u.s, u.node.ID(), u.firstKey)
 
-			// Each of those was counted, so the next is refused before
-			// the registry is asked anything.
+			// The registry is back.
+			u.fake.refusesRotation(http.StatusNoContent)
+			u.s.SetRegistryHook(NewRegistryHook(registry.New(u.fake.server.URL, "test-bearer"), nil))
+
+			if tt.counted {
+				_, err = u.again(key.NewNode().Public())
+				requireAlreadyUsed(t, err)
+
+				return
+			}
+
+			// All three are left, and no more than three.
+			for range maxUnansweredReregistrations {
+				_, err = u.again(key.NewNode().Public())
+				require.NoError(t, err)
+			}
+
 			_, err = u.again(key.NewNode().Public())
 			requireAlreadyUsed(t, err)
+		})
+	}
+}
+
+// sentBySomebodyGone is a request whose sender has gone.
+func sentBySomebodyGone() RegisterOption {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	return FromRequest(ctx)
+}
+
+// TestReregisterUnansweredNotForASenderThatHasGone: the device gave up on one
+// attempt and made another, which was answered. The first is handled late,
+// before the device has sent a map request, and must not move the node off the
+// node key the device was told it has.
+func TestReregisterUnansweredNotForASenderThatHasGone(t *testing.T) {
+	u := registerUnanswered(t)
+	abandoned := key.NewNode().Public()
+	answered := key.NewNode().Public()
+
+	_, err := u.again(answered, FromRequest(t.Context()))
+	require.NoError(t, err)
+
+	_, err = u.again(abandoned, sentBySomebodyGone())
+	requireAlreadyUsed(t, err)
+
+	assertNodeKey(t, u.s, u.node.ID(), answered)
+
+	node, found := u.s.GetNodeByNodeKey(answered)
+	require.True(t, found, "a map request under the node key that was answered")
+	assert.Equal(t, u.node.ID(), node.ID())
+
+	_, rotations := u.fake.recorded()
+	assert.Len(t, rotations, 1, "the registry is asked nothing for the other")
+}
+
+// TestReregisterUnansweredSendersThatHaveGoneAreNotCounted: attempts nobody
+// waits for any more use none of what the live one needs.
+func TestReregisterUnansweredSendersThatHaveGoneAreNotCounted(t *testing.T) {
+	u := registerUnanswered(t)
+
+	for range maxUnansweredReregistrations {
+		_, err := u.again(key.NewNode().Public(), sentBySomebodyGone())
+		requireAlreadyUsed(t, err)
+	}
+
+	for range maxUnansweredReregistrations {
+		live := key.NewNode().Public()
+
+		_, err := u.again(live, FromRequest(t.Context()))
+		require.NoError(t, err)
+		assertNodeKey(t, u.s, u.node.ID(), live)
+	}
+}
+
+// TestReregisterUnansweredAsksForTheSenderUnderTheLock: an attempt may wait
+// for the one before it, and its sender may go while it does.
+func TestReregisterUnansweredAsksForTheSenderUnderTheLock(t *testing.T) {
+	u := registerUnanswered(t)
+
+	asked := 0
+
+	_, err := u.again(key.NewNode().Public(), func(o *registerOptions) {
+		o.abandoned = func() bool {
+			asked++
+
+			mu, ok := u.s.registerLocks.Load(u.machine)
+			if assert.True(t, ok) && !assert.False(t, mu.TryLock(), "the machine's lock is held") {
+				mu.Unlock()
+			}
+
+			return false
+		}
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, asked)
+}
+
+// TestReregisterUnansweredSenderGoesWhileItWaits is the same with a request's
+// context, which ends while the attempt waits for the machine's lock.
+func TestReregisterUnansweredSenderGoesWhileItWaits(t *testing.T) {
+	u := registerUnanswered(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	unlock := u.s.lockRegistration(u.machine)
+	refused := make(chan error, 1)
+
+	// The options are read before the lock is asked for, so by the time the
+	// second one is, the first has the context of a sender still there.
+	arrived := make(chan struct{})
+	request := FromRequest(ctx)
+
+	go func() {
+		_, err := u.again(key.NewNode().Public(), request, func(*registerOptions) {
+			close(arrived)
+		})
+		refused <- err
+	}()
+
+	<-arrived
+	cancel()
+	unlock()
+
+	requireAlreadyUsed(t, <-refused)
+	assertNodeKey(t, u.s, u.node.ID(), u.firstKey)
+}
+
+// TestRegisterForASenderThatHasGone: only a node that is let through without a
+// valid key needs its sender. A registration with a valid key is kept, and so
+// is one under the node key the node has.
+func TestRegisterForASenderThatHasGone(t *testing.T) {
+	fake := newFakeRegistry(t)
+	s, reusable, _ := registryTestState(t, fake)
+	machine := key.NewMachine().Public()
+	first := registerRequest(reusable, key.NewNode().Public())
+
+	node, _, err := s.HandleNodeFromPreAuthKey(first, machine, sentBySomebodyGone())
+	require.NoError(t, err, "a new node")
+
+	_, _, err = s.HandleNodeFromPreAuthKey(first, machine, sentBySomebodyGone())
+	require.NoError(t, err, "the same node key")
+
+	rotated := key.NewNode().Public()
+
+	_, _, err = s.HandleNodeFromPreAuthKey(
+		registerRequest(reusable, rotated), machine, sentBySomebodyGone(),
+	)
+	require.NoError(t, err, "a rotation with a valid key")
+	assertNodeKey(t, s, node.ID(), rotated)
+}
+
+// TestReregisterUnansweredHeardFromMeanwhile: the device is heard from after
+// the attempt was let through and before the registry is asked to record it.
+// The attempt is refused, the registry is asked nothing, and the row and the
+// NodeStore hold the same node under the node key it had.
+func TestReregisterUnansweredHeardFromMeanwhile(t *testing.T) {
+	tests := []struct {
+		name string
+		// heard is the device being heard from. It returns once the
+		// NodeStore knows, and closes done when all of it is over.
+		heard func(t *testing.T, u *unanswered, done chan<- struct{})
+	}{
+		{
+			"a map session",
+			func(t *testing.T, u *unanswered, done chan<- struct{}) {
+				t.Helper()
+
+				_, epoch := u.s.Connect(u.node.ID())
+				assert.NotZero(t, epoch)
+				close(done)
+			},
+		},
+		{
+			// It writes the row, which has to wait for the attempt's
+			// own write to end.
+			"a map request",
+			func(t *testing.T, u *unanswered, done chan<- struct{}) {
+				t.Helper()
+
+				go func() {
+					defer close(done)
+
+					_, err := u.s.UpdateNodeFromMapRequest(u.node.ID(), tailcfg.MapRequest{
+						NodeKey:  u.firstKey,
+						DiscoKey: key.NewDisco().Public(),
+					})
+					assert.NoError(t, err)
+				}()
+
+				assert.Eventually(t, func() bool {
+					node, ok := u.s.GetNodeByID(u.node.ID())
+
+					return ok && !node.DiscoKey().IsZero()
+				}, 5*time.Second, time.Millisecond)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			u := registerUnanswered(t)
+			done := make(chan struct{})
+
+			// The first write of the row from here on is the attempt's,
+			// inside its transaction and before the registry is asked.
+			var written atomic.Bool
+
+			err := u.s.db.DB.Callback().Update().Before("gorm:update").
+				Register("test:heard_from", func(*gorm.DB) {
+					if written.CompareAndSwap(false, true) {
+						tt.heard(t, u, done)
+					}
+				})
+			require.NoError(t, err)
+
+			_, err = u.again(key.NewNode().Public())
+			requireAlreadyUsed(t, err)
+
+			require.True(t, written.Load(), "it was let through as far as its write")
+			<-done
+
+			_, rotations := u.fake.recorded()
+			assert.Empty(t, rotations, "the registry is asked nothing")
+
+			assertNodeKey(t, u.s, u.node.ID(), u.firstKey)
+
+			stored, ok := u.s.GetNodeByID(u.node.ID())
+			require.True(t, ok)
+
+			row, err := u.s.DB().GetNodeByID(u.node.ID())
+			require.NoError(t, err)
+			assert.Equal(t, stored.DiscoKey(), row.DiscoKey)
 		})
 	}
 }

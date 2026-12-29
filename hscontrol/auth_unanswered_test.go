@@ -1,6 +1,9 @@
 package hscontrol
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -108,4 +111,59 @@ func TestRegisterAgainWhenTheRegistryDoesNotAnswer(t *testing.T) {
 	nodes := app.state.ListNodesByUser(types.UserID(user.ID))
 	require.Equal(t, 1, nodes.Len())
 	require.Equal(t, firstKey, nodes.At(0).NodeKey(), "the node keeps the node key it had")
+}
+
+// TestRegisterAgainFromARequestThatWasAbandoned goes through the handler a
+// device's request arrives at. A request whose sender has gone does not move
+// the node, and one whose sender is there does.
+func TestRegisterAgainFromARequestThatWasAbandoned(t *testing.T) {
+	app := createTestApp(t)
+
+	user := app.state.CreateUserForTest("unanswered")
+	request := unansweredRequest(t, app, user)
+	ns := &noiseServer{headscale: app, machineKey: key.NewMachine().Public()}
+
+	register := func(ctx context.Context, nodeKey key.NodePublic) tailcfg.RegisterResponse {
+		t.Helper()
+
+		req := request(nodeKey)
+		req.Version = tailcfg.CurrentCapabilityVersion
+
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		ns.RegistrationHandler(rec, httptest.NewRequestWithContext(
+			ctx, http.MethodPost, "/machine/register", bytes.NewReader(body),
+		))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp tailcfg.RegisterResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+		return resp
+	}
+
+	held := func() key.NodePublic {
+		t.Helper()
+
+		nodes := app.state.ListNodesByUser(types.UserID(user.ID))
+		require.Equal(t, 1, nodes.Len())
+
+		return nodes.At(0).NodeKey()
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	firstKey := key.NewNode().Public()
+	require.Empty(t, register(t.Context(), firstKey).Error)
+
+	resp := register(gone, key.NewNode().Public())
+	assert.Equal(t, "authkey already used", resp.Error)
+	assert.Equal(t, firstKey, held())
+
+	secondKey := key.NewNode().Public()
+	require.Empty(t, register(t.Context(), secondKey).Error)
+	assert.Equal(t, secondKey, held())
 }

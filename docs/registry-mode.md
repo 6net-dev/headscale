@@ -394,17 +394,37 @@ device cannot register until the node is removed.
 
 This head lets it through. The node is given the new node key, which is recorded
 with the registry as a rotation, and keeps its id, its addresses, its owner and
-its tags. All of these must hold:
+its tags. Its name, its host information and, for a node with an owner, its
+expiry are taken from the request, as they are when a node registers again under
+the node key it has. All of these must hold:
 
 - the key is the one that made this node, and has not expired or been deleted;
 - the node has not expired;
 - nothing has been heard from the node: no map request of its has been stored,
   and no map session has been opened for it since the head started;
-- the node has been let through fewer than three times since the head started.
+- the node has been let through fewer than three times since the head started;
+- whoever sent the request is still there to be answered.
 
 Anything else is refused as it is on upstream, and a node that has connected
 rotates its node key with a valid key. A rotation the registry does not record
-leaves the node under the node key it had, and is one of the three.
+leaves the node under the node key it had. One the registry refused is one of
+the three. One it gave no answer to is not: it could not be reached, or answered
+5xx, or the head had no call left to make.
+
+Two gaps remain:
+
+- **A sender that has gone and has not been seen to go.** The head knows that a
+  sender has gone when its request is reset or its connection closes. A
+  connection that is lost and never closed looks open until the head gives up on
+  it, and a request that arrived on one is still let through. If it is handled
+  after the request that was answered, the node is moved to a node key the
+  device no longer uses.
+- **A device first heard from while the rotation is being recorded.** Whether
+  the node has been heard from is asked when the request is handled, and again
+  just before the registry is called. It is not asked after, because the
+  registry then holds the new node key. The call takes ten seconds at the most.
+  The node of a device first heard from during it is moved to the new node key,
+  and its database row may hold the old one until the row is next written.
 
 ## The computer listener
 

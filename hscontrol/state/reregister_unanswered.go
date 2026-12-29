@@ -1,9 +1,13 @@
 package state
 
 import (
+	"errors"
+	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
+	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"tailscale.com/types/key"
 )
@@ -48,6 +52,10 @@ const maxUnansweredReregistrations = 3
 // upstream. The disco key is in the database and the sessions are counted in
 // memory, so after a restart a device that had only ever sent map requests
 // with a zero disco key would count as never heard from.
+//
+// A map request does not wait for the machine's registration lock, so the
+// answer can be out of date by the time it is acted on. It is asked again
+// before the rotation is recorded.
 func pakReregisterUnanswered(
 	n types.NodeView,
 	pak *types.PreAuthKey,
@@ -96,8 +104,10 @@ func pakOwnsAsItDid(n types.NodeView, pak *types.PreAuthKey) bool {
 // [pakReregisterUnanswered] has let through in this run of the head. It is by
 // node id and beside the nodes rather than a field of one, so that an attempt
 // is counted whether or not it goes on to change the node: one the registry
-// refuses, or that finds the registry away, has cost what the count is there
-// to bound. Node ids are not given out twice, so a count is one node's.
+// refuses has cost what the count is there to bound. One the registry gave no
+// answer to is given back ([registryGaveNoAnswer]), so that a registry that is
+// away for a moment does not use up what the device needs when it returns.
+// Node ids are not given out twice, so a count is one node's.
 //
 // It is never pruned. It holds one small entry for each node that was ever
 // let through, and it is empty again when the head starts.
@@ -123,4 +133,32 @@ func (u *unansweredReregistrations) take(id types.NodeID) bool {
 	u.taken[id]++
 
 	return true
+}
+
+// giveBack takes one off the count of id.
+func (u *unansweredReregistrations) giveBack(id types.NodeID) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+
+	if u.taken[id] > 0 {
+		u.taken[id]--
+	}
+}
+
+// registryGaveNoAnswer reports whether err is the registry not being there to
+// record a rotation: it could not be reached, or answered 5xx, or was not
+// asked because the head had no call left to make. Any other answer of the
+// registry's is a refusal.
+func registryGaveNoAnswer(err error) bool {
+	if errors.Is(err, registry.ErrBusy) {
+		return true
+	}
+
+	if status, ok := errors.AsType[*registry.StatusError](err); ok {
+		return status.Status >= http.StatusInternalServerError
+	}
+
+	_, unreached := errors.AsType[*url.Error](err)
+
+	return unreached
 }

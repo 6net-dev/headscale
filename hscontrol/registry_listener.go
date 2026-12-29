@@ -852,7 +852,8 @@ func (r *registryRunner) refusalDue() (time.Duration, bool) {
 //
 // The caller hands cut over once in an outage, and only when the attempt was
 // not refused; until an answer uses it, it is handed over again after each
-// attempt that was not. It is nil otherwise. At most one delay is cut in each
+// attempt that was not. It is nil otherwise, and after a stream that had
+// connected. At most one delay is cut in each
 // backoffMax, whatever the registry does, and every other delay is as long as
 // it would have been: one that follows an early attempt is doubled from the
 // one that was cut.

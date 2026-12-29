@@ -127,7 +127,11 @@ fills only as far as 480 less those. A registry that hangs for five minutes
 is sent eight reads every three seconds meanwhile, and at the moment it
 answers is sent nothing that had been waiting; one that is asked twice as
 fast as it answers never has more than 480 reads waiting to be sent and calls
-left in the budget, taken together.
+left in the budget, taken together. First reads started while the queue has
+nothing due are not held back, so a node that falls due after them waits
+behind them for a reader: about six seconds when 160 nodes a second are newly
+named and the registry takes a second to answer, and about twenty-six at 800
+a second.
 
 **The two settings must stay below what the registry allows one head.** A head
 that asks for more than it is allowed is refused, and a refusal is not free:
@@ -154,8 +158,9 @@ hold back the read of a node that changed. Five hundred devices enrolling at
 once on a head with a full budget are recorded with the registry 480 at once,
 during a sweep or not, and the last two and a half seconds later, or five
 seconds later if nodes are waiting to be read all that time. The device waits
-for its registration that long, and five seconds is as long as a call waits. A
-call that has waited five seconds for the budget is not made: the registration
+for its registration that long, and five seconds is as long as a call waits,
+so in that second case the last of them may fail and be asked again. A call
+that has waited five seconds for the budget is not made: the registration
 fails with a server error, nothing is written, and the device's client asks
 again, which is safe because a registration is recorded once however often it
 is sent. The call itself then has five seconds to be answered, so a
@@ -168,7 +173,7 @@ thousand 5 minutes 15 seconds later, with nothing refused and no node closed
 second, with five other changes a second arriving throughout). A change named
 while that queue is being read waits its turn behind it: at most one second
 for every eight nodes ahead, so 125 seconds behind a thousand and 375 behind
-three thousand, whoever those nodes belong to. **A withdrawal among N nodes
+three thousand, whoever those nodes belong to. **A change among N nodes
 named at once therefore waits up to (N − 480) / 8 seconds to be read.** The
 node is served its last World for that time; it is not closed, because nothing
 has been refused. A head restarted with three thousand nodes named in its
@@ -271,15 +276,18 @@ yet read.
 
 **A restart does not start the grace again, and does not run it either.** The
 cache file is written within a second of a read landing, a refusal being
-counted or a node closing, and always on a clean shutdown. Beside each World
+counted or a node closing, and always on a clean shutdown. While refusals are
+being counted it is therefore rewritten once a second. Beside each World
 it holds which nodes the stream has named and the head has not read
 (`changed`); for each of those the registry was refusing, how much has been
 counted against it and when its own last refused read was (`refused`, with
 `counted_ms` and `last`); the last refused read of any node, if nothing else
 has been heard since (`refused_last`); when all of that was written
 (`refused_as_of`); and which nodes are closed (`closed`). A head that starts
-on that file loads a closed node closed, and gives every other node exactly
-as much of its thirty seconds as it had left.
+on that file loads a closed node closed, and gives every other node what was
+left of its thirty seconds. That is by the larger of the two counts kept for
+a node, its own refused reads and the head's since it was named: the file
+holds the larger, and both go on from it.
 
 The time the head was down is not counted, however long it was, and neither
 is anything else that passed since the refusals began: answers in between,
@@ -289,15 +297,27 @@ its whole grace. There is one exception, and it counts no more than the head
 would have counted had it not stopped: a head that stopped within five
 seconds of a refused read, having heard nothing else since, takes up the gap
 that read left open, so that if its first read after starting is refused too,
-the time between the two is counted, up to five seconds. A time in the file
-that is still to come, on a clock that was set back, is ignored.
+the time between the two is counted, up to five seconds. That is one gap for
+each restart, not one for a node's life: a head restarted again and again,
+each time within five seconds of a refused read and refused again as it
+starts, counts a gap each time, and so closes the node sooner than thirty
+seconds of its own running. A time in the file that is still to come, on a
+clock that was set back, is ignored, and a clock set back after the head has
+started takes nothing off what was counted.
 
-A head that is restarted more often than every ten seconds while the registry
-answers errors and its stream carries only the heartbeat never closes the
-node: no run hears two heartbeats, one fault is counted for each, and one
-counted fault is no time. Restarted every ten to fifteen seconds it closes
-the node in about six minutes. A head from before these keys ignores them,
-and serves each node its last World until the registry is read.
+A head that keeps being restarted while the registry answers errors and its
+stream carries only the heartbeat may never close the node. An error counts
+once for each line of the stream, the heartbeat comes fifteen seconds after
+a stream connects, and one counted error is no time: a run of the head has to
+hear a heartbeat and then be refused a read, which is about eighteen seconds
+in, and time is counted only from one such read to the next. So a head
+restarted more often than about every eighteen seconds counts nothing, and
+neither does one restarted about every twenty-three to thirty-two; restarted
+every eighteen to twenty-two seconds, or less often than every thirty-two, it
+closes the node in roughly two to four minutes. Under refusals (429) none of this
+applies: every refused read counts, and a head restarted in a loop still
+closes the node at thirty seconds. A head from before these keys ignores
+them, and serves each node its last World until the registry is read.
 
 So for an operator:
 
@@ -324,9 +344,9 @@ So for an operator:
 - **A registry that refuses the change stream** leaves the head told of no
   change. Nothing is named, so nothing closes: every node is served the World
   the head last read, the head goes on reading each World again once it is a
-  minute old, and a withdrawal reaches a device when the stream is given again
+  minute old, and a change reaches a device when the stream is given again
   or when that node's read is answered, whichever comes first. If the reads
-  are refused as well, withdrawals wait until one of the two is answered. It
+  are refused as well, changes wait until one of the two is answered. It
   takes no restart to get here: the registry ends every stream after fifteen
   minutes, and the reconnect comes out of the same budget as the reads. The
   head says so at **Error** once the stream has been refused for thirty

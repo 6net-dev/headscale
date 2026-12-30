@@ -1957,6 +1957,18 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	nodeToRegister.IPv4 = ipv4
 	nodeToRegister.IPv6 = ipv6
 
+	// They are given back where the head knows that the node was not written,
+	// which is wherever this returns before the commit. An error from the
+	// commit itself does not say so, and they then stay taken until the head
+	// starts again.
+	unwritten := true
+
+	defer func() {
+		if unwritten {
+			s.ipAlloc.GiveBack(nodeToRegister.IPs())
+		}
+	}()
+
 	// Seed GivenName from the sanitised raw hostname. [NodeStore.PutNode]
 	// bumps on collision and falls back to "node" if the sanitised
 	// result is empty (pure non-ASCII / punctuation input).
@@ -2036,6 +2048,9 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 		if refused != nil {
 			return nil, refused
 		}
+
+		// The commit is next.
+		unwritten = false
 
 		return &nodeToRegister, nil
 	})

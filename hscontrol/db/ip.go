@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/netip"
+	"slices"
 	"sync"
 
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -43,10 +44,18 @@ type IPAllocator struct {
 
 	// Set of all IPs handed out.
 	// This might not be in sync with the database,
-	// but it is more conservative. If saves to the
-	// database fails, the IP will be allocated here
-	// until the next restart of Headscale.
+	// but it is more conservative. An IP handed out for
+	// a node that is known not to have been written is
+	// given back, see [IPAllocator.GiveBack]. Where that
+	// is not known, and where [HSDatabase.BackfillNodeIPs]
+	// was undone, the IP will be allocated here until the
+	// next restart of Headscale.
 	usedIPs netipx.IPSetBuilder
+
+	// IPs that were given back, in that order. The
+	// sequential strategy hands these out before it goes
+	// on from the previous IP.
+	givenBack []netip.Addr
 }
 
 // NewIPAllocator returns a new [IPAllocator] singleton which
@@ -148,21 +157,21 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 	)
 
 	if i.prefix4 != nil {
-		ret4, err = i.next(i.prev4, i.prefix4)
+		ret4, err = i.take(&i.prev4, i.prefix4)
 		if err != nil {
 			return nil, nil, fmt.Errorf("allocating IPv4 address: %w", err)
 		}
-
-		i.prev4 = *ret4
 	}
 
 	if i.prefix6 != nil {
-		ret6, err = i.next(i.prev6, i.prefix6)
+		ret6, err = i.take(&i.prev6, i.prefix6)
 		if err != nil {
+			if ret4 != nil {
+				i.giveBack(*ret4)
+			}
+
 			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", err)
 		}
-
-		i.prev6 = *ret6
 	}
 
 	return ret4, ret6, nil
@@ -177,14 +186,7 @@ func (i *IPAllocator) allocateNext4() (*netip.Addr, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	ret, err := i.next(i.prev4, i.prefix4)
-	if err != nil {
-		return nil, err
-	}
-
-	i.prev4 = *ret
-
-	return ret, nil
+	return i.take(&i.prev4, i.prefix4)
 }
 
 // allocateNext6 mirrors allocateNext4 for the IPv6 prefix.
@@ -192,12 +194,29 @@ func (i *IPAllocator) allocateNext6() (*netip.Addr, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	ret, err := i.next(i.prev6, i.prefix6)
+	return i.take(&i.prev6, i.prefix6)
+}
+
+// take hands out one address of prefix: one that was given back if there is
+// one, and otherwise the next after prev, which it moves. prev is not moved for
+// an address that was given back: the addresses between that one and prev may
+// be those of deleted nodes, and are not to be handed out again at once.
+// i.mu is held.
+func (i *IPAllocator) take(prev *netip.Addr, prefix *netip.Prefix) (*netip.Addr, error) {
+	if at := slices.IndexFunc(i.givenBack, prefix.Contains); at >= 0 {
+		ip := i.givenBack[at]
+		i.givenBack = slices.Delete(i.givenBack, at, at+1)
+		i.usedIPs.Add(ip)
+
+		return &ip, nil
+	}
+
+	ret, err := i.next(*prev, prefix)
 	if err != nil {
 		return nil, err
 	}
 
-	i.prev6 = *ret
+	*prev = *ret
 
 	return ret, nil
 }
@@ -403,6 +422,34 @@ func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 	return ret, err
 }
 
+// GiveBack takes back addresses that were handed out for a node that was not
+// written. That node never had them, so they are for the next one. It is only
+// for a caller that knows that the node was not written. The addresses of a
+// node that was deleted go to [IPAllocator.FreeIPs].
+func (i *IPAllocator) GiveBack(ips []netip.Addr) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	for _, ip := range ips {
+		i.giveBack(ip)
+	}
+}
+
+// giveBack is [IPAllocator.GiveBack] of one address, with i.mu held.
+func (i *IPAllocator) giveBack(ip netip.Addr) {
+	i.usedIPs.Remove(ip)
+
+	// The random strategy finds it like any other that is not used.
+	if i.strategy != types.IPAllocationStrategySequential || slices.Contains(i.givenBack, ip) {
+		return
+	}
+
+	i.givenBack = append(i.givenBack, ip)
+}
+
+// FreeIPs takes back the addresses of a node that was deleted. The sequential
+// strategy hands them out again when it comes to them. It does not go back for
+// those it is past, so these are free again after a restart of Headscale.
 func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
 	i.mu.Lock()
 	defer i.mu.Unlock()

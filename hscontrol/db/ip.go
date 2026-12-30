@@ -47,8 +47,9 @@ type IPAllocator struct {
 	// but it is more conservative. An IP handed out for
 	// a node that is known not to have been written is
 	// given back, see [IPAllocator.GiveBack]. Where that
-	// is not known, the IP will be allocated here until
-	// the next restart of Headscale.
+	// is not known, and where [HSDatabase.BackfillNodeIPs]
+	// was undone, the IP will be allocated here until the
+	// next restart of Headscale.
 	usedIPs netipx.IPSetBuilder
 
 	// IPs that were given back, in that order. The
@@ -422,9 +423,9 @@ func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
 }
 
 // GiveBack takes back addresses that were handed out for a node that was not
-// written. No node ever had them, so they are for the next one. It is only for
-// a caller that knows that the node was not written. The addresses of a node
-// that was deleted go to [IPAllocator.FreeIPs].
+// written. That node never had them, so they are for the next one. It is only
+// for a caller that knows that the node was not written. The addresses of a
+// node that was deleted go to [IPAllocator.FreeIPs].
 func (i *IPAllocator) GiveBack(ips []netip.Addr) {
 	i.mu.Lock()
 	defer i.mu.Unlock()

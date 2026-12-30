@@ -105,6 +105,36 @@ func TestAddressGivenBackTwiceIsGivenOnce(t *testing.T) {
 	require.Equal(t, addrs("100.64.0.2"), nextIPs(t, alloc))
 }
 
+// TestGivenBackAddressIsUsedOnceTaken: an address that was given back is not
+// used, and is used again from when it is handed out, under either strategy.
+func TestGivenBackAddressIsUsedOnceTaken(t *testing.T) {
+	for _, strategy := range []types.IPAllocationStrategy{
+		types.IPAllocationStrategySequential,
+		types.IPAllocationStrategyRandom,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			// Two addresses for nodes.
+			alloc := giveBackAllocator(t, "100.64.0.0/30", "", strategy)
+			nextIPs(t, alloc)
+			ips := nextIPs(t, alloc)
+
+			requireUsed := func(want bool) {
+				t.Helper()
+
+				used, err := alloc.usedIPs.IPSet()
+				require.NoError(t, err)
+				require.Equal(t, want, used.Contains(ips[0]))
+			}
+
+			requireUsed(true)
+			alloc.GiveBack(ips)
+			requireUsed(false)
+			require.Equal(t, ips, nextIPs(t, alloc))
+			requireUsed(true)
+		})
+	}
+}
+
 // TestFreedAddressIsNotNext: the address of a node that was deleted is not the
 // next node's, also where an address below it was given back since.
 func TestFreedAddressIsNotNext(t *testing.T) {

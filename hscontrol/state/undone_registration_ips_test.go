@@ -1,6 +1,9 @@
 package state
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"net/netip"
 	"sync"
 	"testing"
@@ -8,6 +11,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/registry"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	"tailscale.com/types/key"
 )
 
@@ -221,6 +225,65 @@ func TestFailedCommitKeepsTheAddresses(t *testing.T) {
 	node, err = h.register(h.device(t))
 	require.NoError(t, err)
 	requireIPs(t, node, "100.64.0.1", "fd7a:115c:a1e0::1")
+}
+
+var errNoCommitAnswer = errors.New("no answer to the commit")
+
+// unansweredCommits is a database whose commits happen and return
+// [errNoCommitAnswer].
+type unansweredCommits struct{ *sql.DB }
+
+func (u unansweredCommits) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := u.DB.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+
+	return &unansweredTx{tx}, nil
+}
+
+type unansweredTx struct{ *sql.Tx }
+
+func (u *unansweredTx) Commit() error {
+	err := u.Tx.Commit()
+	if err != nil {
+		return err
+	}
+
+	return errNoCommitAnswer
+}
+
+// TestUnansweredCommitKeepsTheAddresses: the node was written, and the head has
+// an error for it. The node has its addresses, and the next one has others.
+func TestUnansweredCommitKeepsTheAddresses(t *testing.T) {
+	s, pak, _ := registryTestState(t, nil)
+
+	register := func() (types.NodeView, error) {
+		node, _, err := s.HandleNodeFromPreAuthKey(
+			registerRequest(pak, key.NewNode().Public()), key.NewMachine().Public(),
+		)
+
+		return node, err
+	}
+
+	answered := s.db.DB.Statement.ConnPool
+	conns, err := s.db.DB.DB()
+	require.NoError(t, err)
+
+	s.db.DB.Statement.ConnPool = unansweredCommits{conns}
+	_, err = register()
+	s.db.DB.Statement.ConnPool = answered
+
+	require.ErrorIs(t, err, errNoCommitAnswer)
+
+	rows, err := s.db.ListNodes()
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	requireIPs(t, rows[0].View(), "100.64.0.1", "fd7a:115c:a1e0::1")
+
+	node, err := register()
+	require.NoError(t, err)
+	requireIPs(t, node, "100.64.0.2", "fd7a:115c:a1e0::2")
 }
 
 // TestDeletedNodesAddressesAreNotTheNextOnes: the addresses of a node that was
